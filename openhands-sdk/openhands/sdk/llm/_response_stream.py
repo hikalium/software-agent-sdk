@@ -84,7 +84,10 @@ def _response_event(event: object) -> ResponseStreamEvent | None:
 
 
 def response_events(stream: Iterable[object]) -> Iterator[ResponseStreamEvent]:
+    from openhands.sdk.llm.local_archive import record_chunk
+
     for event in stream:
+        record_chunk(event)
         normalized = _response_event(event)
         if normalized is not None:
             yield normalized
@@ -93,7 +96,10 @@ def response_events(stream: Iterable[object]) -> Iterator[ResponseStreamEvent]:
 async def async_response_events(
     stream: AsyncIterable[object],
 ) -> AsyncIterator[ResponseStreamEvent]:
+    from openhands.sdk.llm.local_archive import record_chunk
+
     async for event in stream:
+        record_chunk(event)
         normalized = _response_event(event)
         if normalized is not None:
             yield normalized

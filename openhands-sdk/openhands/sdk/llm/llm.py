@@ -163,7 +163,11 @@ from openhands.sdk.llm.utils.openhands_provider import (
     litellm_call_kwargs,
 )
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
-from openhands.sdk.llm.local_archive import archive_attempt, record_chunk, record_response
+from openhands.sdk.llm.local_archive import (
+    archive_attempt,
+    record_chunk,
+    record_response,
+)
 from openhands.sdk.llm.utils.telemetry import Telemetry
 from openhands.sdk.llm.utils.vertex_preflight import assert_vertex_sdk_available
 from openhands.sdk.logger import ENV_LOG_DIR, get_logger
@@ -248,7 +252,9 @@ def _restore_query_on_retry(messages, telemetry_ctx):
             and messages
             and messages[-1]["role"] == "tool"
         ):
-            previous = next((m for m in reversed(messages) if m["role"] == "user"), None)
+            previous = next(
+                (m for m in reversed(messages) if m["role"] == "user"), None
+            )
             if previous is not None:
                 # Only this call's formatted payload changes. Keep all tool
                 # results and leave the saved conversation and retry budget intact.
@@ -256,8 +262,14 @@ def _restore_query_on_retry(messages, telemetry_ctx):
                 content = previous.get("content")
                 if isinstance(content, str) and content.strip():
                     reminder += "\nEarlier user message for reference:\n" + content
-                elif isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
-                    reminder += "\nEarlier user message for reference:\n" + content[0]["text"]
+                elif (
+                    isinstance(content, list)
+                    and len(content) == 1
+                    and content[0].get("type") == "text"
+                ):
+                    reminder += (
+                        "\nEarlier user message for reference:\n" + content[0]["text"]
+                    )
                 messages.append({"role": "user", "content": reminder})
                 telemetry_ctx["messages"] = messages.copy()
                 logger.info("Prepared a continuation message for the next LLM retry")
@@ -1515,7 +1527,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 # changed chunk id reads as a retry (StreamContext._emit_delta).
                 delta_chunk = ModelResponseStream(
                     id=event.item_id,
-                    choices=[StreamingChoices(delta=Delta(content=delta))],
+                    choices=[
+                        StreamingChoices(
+                            delta=(
+                                Delta(reasoning_content=delta)
+                                if isinstance(event, ReasoningSummaryTextDeltaEvent)
+                                else Delta(content=delta)
+                            )
+                        )
+                    ],
                 )
 
         return output_item, delta_chunk
@@ -2048,7 +2068,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         @self._make_retry_decorator()
         @archive_attempt(
-            self, {"messages": formatted_messages, "tools": call_kwargs.get("tools")}, call_kwargs,
+            self,
+            {"messages": formatted_messages, "tools": call_kwargs.get("tools")},
+            call_kwargs,
         )
         def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
@@ -2175,7 +2197,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         @self._make_retry_decorator()
         @self._async_hard_timeout_decorator()
         @archive_attempt(
-            self, {"messages": formatted_messages, "tools": call_kwargs.get("tools")}, call_kwargs,
+            self,
+            {"messages": formatted_messages, "tools": call_kwargs.get("tools")},
+            call_kwargs,
         )
         async def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
@@ -2324,7 +2348,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         @self._make_retry_decorator()
         @archive_attempt(
-            self, {"instructions": instructions, "input": input_items, "tools": resp_tools}, call_kwargs,
+            self,
+            {"instructions": instructions, "input": input_items, "tools": resp_tools},
+            call_kwargs,
         )
         def _one_attempt(**retry_kwargs: Any) -> ResponsesAPIResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
@@ -2365,7 +2391,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 if not isinstance(ret, Iterable):
                     raise TypeError(f"Expected a response stream, got {type(ret)}")
                 for event in response_events(ret):
-                    record_chunk(event)
                     if isinstance(event, ResponseCompletedEvent):
                         completed_response = event
                     output_item, delta_chunk = self._process_stream_event(
@@ -2497,7 +2522,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         @self._make_retry_decorator()
         @self._async_hard_timeout_decorator()
         @archive_attempt(
-            self, {"instructions": instructions, "input": input_items, "tools": resp_tools}, call_kwargs,
+            self,
+            {"instructions": instructions, "input": input_items, "tools": resp_tools},
+            call_kwargs,
         )
         async def _one_attempt(
             **retry_kwargs: Any,
@@ -2547,7 +2574,6 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     async for event in async_response_events(
                         self._aiter_with_idle_timeout(ret)
                     ):
-                        record_chunk(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
@@ -2560,12 +2586,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 else:
                     if not isinstance(ret, Iterable):
                         raise TypeError(f"Expected a response stream, got {type(ret)}")
-                    loop = asyncio.get_running_loop()
-                    events = await loop.run_in_executor(
-                        None, list, response_events(ret)
-                    )
+                    events = await asyncio.to_thread(list, response_events(ret))
                     for event in events:
-                        record_chunk(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(

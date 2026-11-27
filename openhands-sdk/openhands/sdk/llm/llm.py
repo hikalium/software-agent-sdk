@@ -162,6 +162,7 @@ from openhands.sdk.llm.utils.openhands_provider import (
     litellm_call_kwargs,
 )
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
+from openhands.sdk.llm.local_archive import archive_attempt, record_chunk, record_response
 from openhands.sdk.llm.utils.telemetry import Telemetry
 from openhands.sdk.llm.utils.vertex_preflight import assert_vertex_sdk_available
 from openhands.sdk.logger import ENV_LOG_DIR, get_logger
@@ -1519,6 +1520,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         if session is None:
             session = self.session
+        record_response(completed_resp)
         session.telemetry.on_response(
             completed_resp,
             provider_info=self._provider_info,
@@ -1831,6 +1833,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 reasoning. Raising here, inside the retry boundary, ensures
                 both cases are retried.
         """
+        record_response(resp)
         raw_resp: ModelResponse | None = None
         if use_mock_tools:
             raw_resp = copy.deepcopy(resp)
@@ -2016,6 +2019,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @archive_attempt(
+            self, {"messages": formatted_messages, "tools": call_kwargs.get("tools")}, call_kwargs,
+        )
         def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
@@ -2139,6 +2145,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         @self._make_retry_decorator()
         @self._async_hard_timeout_decorator()
+        @archive_attempt(
+            self, {"messages": formatted_messages, "tools": call_kwargs.get("tools")}, call_kwargs,
+        )
         async def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
@@ -2284,6 +2293,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @archive_attempt(
+            self, {"instructions": instructions, "input": input_items, "tools": resp_tools}, call_kwargs,
+        )
         def _one_attempt(**retry_kwargs: Any) -> ResponsesAPIResponse:
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
@@ -2299,6 +2311,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         "provider returned a non-streaming response; "
                         "no on_token deltas will be emitted."
                     )
+                record_response(ret)
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
@@ -2322,6 +2335,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 if not isinstance(ret, Iterable):
                     raise TypeError(f"Expected a response stream, got {type(ret)}")
                 for event in response_events(ret):
+                    record_chunk(event)
                     if isinstance(event, ResponseCompletedEvent):
                         completed_response = event
                     output_item, delta_chunk = self._process_stream_event(
@@ -2452,6 +2466,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         @self._make_retry_decorator()
         @self._async_hard_timeout_decorator()
+        @archive_attempt(
+            self, {"instructions": instructions, "input": input_items, "tools": resp_tools}, call_kwargs,
+        )
         async def _one_attempt(
             **retry_kwargs: Any,
         ) -> ResponsesAPIResponse:
@@ -2474,6 +2491,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         "provider returned a non-streaming response; "
                         "no on_token deltas will be emitted."
                     )
+                record_response(ret)
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
@@ -2499,6 +2517,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     async for event in async_response_events(
                         self._aiter_with_idle_timeout(ret)
                     ):
+                        record_chunk(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
@@ -2516,6 +2535,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         None, list, response_events(ret)
                     )
                     for event in events:
+                        record_chunk(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
@@ -2770,6 +2790,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 chunks: list[ModelResponseStream] = []
                 stream = cast(Iterable[ModelResponseStream], ret)
                 for chunk in stream:
+                    record_chunk(chunk)
                     on_token(chunk)
                     chunks.append(chunk)
                 ret = self._combine_chat_stream(chunks, messages)
@@ -2813,6 +2834,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     if isinstance(ret, AsyncIterable):
                         stream = cast(AsyncIterable[ModelResponseStream], ret)
                         async for chunk in self._aiter_with_idle_timeout(stream):
+                            record_chunk(chunk)
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
                     else:
@@ -2823,6 +2845,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                             None, list, cast(Iterable[ModelResponseStream], ret)
                         )
                         for chunk in synced_chunks:
+                            record_chunk(chunk)
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
                     ret = self._combine_chat_stream(chunks, messages)

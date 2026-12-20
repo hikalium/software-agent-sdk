@@ -3,7 +3,6 @@
 import json
 import os
 from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import wraps
 from inspect import iscoroutinefunction
@@ -13,19 +12,35 @@ from uuid import uuid4
 from httpx import Response
 from pydantic import BaseModel
 
+from openhands.sdk.llm.archive_http import attempt_directory, install_http_archive
 from openhands.sdk.llm.utils.telemetry import _safe_json
 from openhands.sdk.utils.redact import redact_text_secrets
 
-ARCHIVE = Path("/var/lib/openhands/llm-archive")
-_current_attempt = ContextVar("openhands_archive_attempt", default=None)
+ARCHIVE = os.environ.get("OPENHANDS_LLM_ARCHIVE_DIR")
+if ARCHIVE:
+    install_http_archive()
 
 # Keep generation controls; transport credentials, clients and HTTP headers
 # are outside the model input. Preserve message and tool content verbatim.
 GENERATION_OPTIONS = (
-    "temperature", "top_p", "max_tokens", "max_completion_tokens",
-    "max_output_tokens", "stream", "stop", "seed", "reasoning", "reasoning_effort",
-    "tool_choice", "parallel_tool_calls", "response_format", "text", "include",
-    "previous_response_id", "truncation", "store",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "stream",
+    "stop",
+    "seed",
+    "reasoning",
+    "reasoning_effort",
+    "tool_choice",
+    "parallel_tool_calls",
+    "response_format",
+    "text",
+    "include",
+    "previous_response_id",
+    "truncation",
+    "store",
 )
 
 
@@ -43,23 +58,26 @@ def write_json(path, value):
 
 
 def record_response(response):
-    directory = _current_attempt.get()
+    directory = attempt_directory.get()
     if directory is not None:
         write_json(directory / "response.json", response)
 
 
 def record_chunk(chunk):
-    directory = _current_attempt.get()
+    directory = attempt_directory.get()
     if directory is not None:
         with (directory / "stream.jsonl").open("a", encoding="utf-8") as file:
             file.write(json.dumps(chunk, default=_safe_json, ensure_ascii=False) + "\n")
 
 
 def archive_attempt(llm, payload, options):
+    if not ARCHIVE:
+        return lambda call: call
+
     @contextmanager
     def attempt(overrides):
         now = datetime.now(UTC)
-        directory = ARCHIVE / now.date().isoformat() / uuid4().hex
+        directory = Path(ARCHIVE) / now.date().isoformat() / uuid4().hex
         directory.mkdir(parents=True, mode=0o700)
         effective = options | overrides
         request = {
@@ -70,7 +88,7 @@ def archive_attempt(llm, payload, options):
             **payload,
         }
         write_json(directory / "request.json", request)
-        token = _current_attempt.set(directory)
+        token = attempt_directory.set(directory)
         try:
             yield
         except BaseException as error:
@@ -88,10 +106,11 @@ def archive_attempt(llm, payload, options):
             write_json(directory / "error.json", details)
             raise
         finally:
-            _current_attempt.reset(token)
+            attempt_directory.reset(token)
 
     def decorate(call):
         if iscoroutinefunction(call):
+
             @wraps(call)
             async def async_call(**kwargs):
                 with attempt(kwargs):

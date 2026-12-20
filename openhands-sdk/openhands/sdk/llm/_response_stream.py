@@ -160,8 +160,11 @@ _NO_RESPONSE = "Responses stream finished without a completed response"
 
 
 def response_events(stream: Iterable[object]) -> Iterator[ResponseStreamEvent]:
+    from openhands.sdk.llm.local_archive import record_chunk
+
     try:
         for event in stream:
+            record_chunk(event)
             normalized = _response_event(event)
             if normalized is not None:
                 yield normalized
@@ -174,8 +177,11 @@ def response_events(stream: Iterable[object]) -> Iterator[ResponseStreamEvent]:
 async def async_response_events(
     stream: AsyncIterable[object],
 ) -> AsyncIterator[ResponseStreamEvent]:
+    from openhands.sdk.llm.local_archive import record_chunk
+
     try:
         async for event in stream:
+            record_chunk(event)
             normalized = _response_event(event)
             if normalized is not None:
                 yield normalized

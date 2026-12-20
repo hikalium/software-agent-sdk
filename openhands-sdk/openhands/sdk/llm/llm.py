@@ -188,6 +188,8 @@ from openhands.sdk.llm.utils.openhands_provider import (
     litellm_call_kwargs,
 )
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
+from openhands.sdk.llm.local_archive import archive_attempt, record_chunk
+from openhands.sdk.llm.local_archive import record_response as record_local_response
 from openhands.sdk.llm.utils.telemetry import Telemetry
 from openhands.sdk.llm.utils.vertex_preflight import assert_vertex_sdk_available
 from openhands.sdk.logger import ENV_LOG_DIR, get_logger
@@ -1560,6 +1562,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         header = responses_stream_cost_header(stream)
         if header is None and wire_usage is not None and transport is not None:
             header = transport.buffered_header
+        record_local_response(completed_resp)
         session.telemetry.on_response(
             completed_resp,
             provider_info=self._provider_info,
@@ -1901,6 +1904,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 reasoning. Raising here, inside the retry boundary, ensures
                 both cases are retried.
         """
+        record_response(resp)
+        record_local_response(resp)
         raw_resp: ModelResponse | None = None
         if use_mock_tools:
             raw_resp = copy.deepcopy(resp)
@@ -2101,6 +2106,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @archive_attempt(
+            self, {"messages": formatted_messages, "tools": call_kwargs.get("tools")}, call_kwargs,
+        )
         @capture_attempt(self.usage_id)
         def _one_attempt(
             **retry_kwargs: Any,
@@ -2245,6 +2253,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         @self._make_retry_decorator()
         @capture_attempt(self.usage_id)
         @self._async_hard_timeout_decorator()
+        @archive_attempt(
+            self, {"messages": formatted_messages, "tools": call_kwargs.get("tools")}, call_kwargs,
+        )
         async def _one_attempt(
             **retry_kwargs: Any,
         ) -> tuple[ModelResponse, str, ProviderUsage | None]:
@@ -2409,6 +2420,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         )
 
         @self._make_retry_decorator()
+        @archive_attempt(
+            self, {"instructions": instructions, "input": input_items, "tools": resp_tools}, call_kwargs,
+        )
         @capture_attempt(self.usage_id)
         def _one_attempt(
             **retry_kwargs: Any,
@@ -2428,6 +2442,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
             if isinstance(ret, ResponsesAPIResponse):
                 record_response(ret)
+                record_local_response(ret)
                 wire_usage = transport.bind(ret)
                 provider_usage = wire_usage.reported() if wire_usage else None
                 if user_enable_streaming:
@@ -2436,6 +2451,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         "provider returned a non-streaming response; "
                         "no on_token deltas will be emitted."
                     )
+                record_response(ret)
+                record_local_response(ret)
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
@@ -2467,6 +2484,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 try:
                     for event in response_events(ret):
                         record_fragment(event)
+                        record_chunk(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
@@ -2617,6 +2635,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         @self._make_retry_decorator()
         @capture_attempt(self.usage_id)
         @self._async_hard_timeout_decorator()
+        @archive_attempt(
+            self, {"instructions": instructions, "input": input_items, "tools": resp_tools}, call_kwargs,
+        )
         async def _one_attempt(
             **retry_kwargs: Any,
         ) -> tuple[ResponsesAPIResponse, str, ProviderUsage | None]:
@@ -2640,6 +2661,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
             if isinstance(ret, ResponsesAPIResponse):
                 record_response(ret)
+                record_local_response(ret)
                 wire_usage = transport.bind(ret)
                 provider_usage = wire_usage.reported() if wire_usage else None
                 if user_enable_streaming:
@@ -2648,6 +2670,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         "provider returned a non-streaming response; "
                         "no on_token deltas will be emitted."
                     )
+                record_response(ret)
+                record_local_response(ret)
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
@@ -2681,6 +2705,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                             self._aiter_with_idle_timeout(ret)
                         ):
                             record_fragment(event)
+                            record_chunk(event)
                             if isinstance(event, ResponseCompletedEvent):
                                 completed_response = event
                             output_item, delta_chunk = self._process_stream_event(
@@ -2704,6 +2729,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         close_responses_stream(ret)
                     for event in events:
                         record_fragment(event)
+                        record_chunk(event)
                         if isinstance(event, ResponseCompletedEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
@@ -2988,6 +3014,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 stream = cast(Iterable[ModelResponseStream], ret)
                 for chunk in stream:
                     record_fragment(chunk)
+                    record_chunk(chunk)
                     on_token(chunk)
                     chunks.append(chunk)
                 ret = self._combine_chat_stream(chunks, messages)
@@ -2996,6 +3023,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 f"Expected ModelResponse, got {type(ret)}"
             )
             record_response(ret)
+            record_local_response(ret)
             return ret
 
     async def _atransport_call(
@@ -3040,6 +3068,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         stream = cast(AsyncIterable[ModelResponseStream], ret)
                         async for chunk in self._aiter_with_idle_timeout(stream):
                             record_fragment(chunk)
+                            record_chunk(chunk)
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
                     else:
@@ -3051,6 +3080,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         )
                         for chunk in synced_chunks:
                             record_fragment(chunk)
+                            record_chunk(chunk)
                             await _invoke_token_callback(on_token, chunk)
                             chunks.append(chunk)
                     ret = self._combine_chat_stream(chunks, messages)
@@ -3059,6 +3089,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     f"Expected ModelResponse, got {type(ret)}"
                 )
                 record_response(ret)
+                record_local_response(ret)
                 return ret
 
             finally:

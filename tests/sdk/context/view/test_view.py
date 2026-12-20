@@ -37,15 +37,15 @@ def test_view_forgets_events() -> None:
         ),
     ]
 
-    # All events should be forgotten and removed.
+    # All but the latest user request should be forgotten.
     view = View.from_events(events)
-    assert view.events == []
+    assert view.events == message_events[-1:]
 
 
 def test_view_keeps_non_forgotten_events() -> None:
     """Tests that views keep non-forgotten events."""
     message_events: list[Event] = [message_event(f"Event {i}") for i in range(5)]
-    message_event_ids = {event.id for event in message_events}
+    message_event_ids = {event.id for event in message_events[:-1]}
 
     for forgotten_event_id in message_event_ids:
         events: list[Event] = [

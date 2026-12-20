@@ -535,7 +535,7 @@ class _ActionBatch:
         if should_continue and followup:
             on_event(
                 MessageEvent(
-                    source="user",
+                    source="environment",
                     llm_message=Message(
                         role="user",
                         content=[TextContent(text=followup)],
@@ -1019,7 +1019,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         except FunctionCallValidationError as e:
             logger.warning(f"LLM generated malformed function call: {e}")
             error_message = MessageEvent(
-                source="user",
+                source="environment",
                 llm_message=Message(
                     role="user",
                     content=[TextContent(text=str(e))],
@@ -1033,7 +1033,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             logger.warning(f"LLM output blocked by content filter: {e}")
             on_event(
                 MessageEvent(
-                    source="user",
+                    source="environment",
                     llm_message=Message(
                         role="user",
                         content=[
@@ -1257,7 +1257,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         except FunctionCallValidationError as e:
             logger.warning(f"LLM generated malformed function call: {e}")
             error_message = MessageEvent(
-                source="user",
+                source="environment",
                 llm_message=Message(
                     role="user",
                     content=[TextContent(text=str(e))],
@@ -1271,7 +1271,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             logger.warning(f"LLM output blocked by content filter: {e}")
             on_event(
                 MessageEvent(
-                    source="user",
+                    source="environment",
                     llm_message=Message(
                         role="user",
                         content=[

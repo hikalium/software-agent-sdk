@@ -20,7 +20,10 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import Condensation, MessageEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.llm import LLMResponse
-from openhands.sdk.llm.exceptions import LLMContextWindowExceedError
+from openhands.sdk.llm.exceptions import (
+    LLMContentPolicyViolationError,
+    LLMContextWindowExceedError,
+)
 from openhands.sdk.llm.utils.metrics import MetricsSnapshot
 from openhands.sdk.settings.model import OpenHandsAgentSettings
 
@@ -199,3 +202,35 @@ def test_profile_option_defaults_on_and_round_trips(config):
         "auto_compact_on_context_exhaustion", True
     )
     assert isinstance(agent.condenser, LLMSummarizingCondenser)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_model_error_feedback_does_not_replace_latest_user_input(
+    monkeypatch, tmp_path, use_async
+):
+    def fail(*args, **kwargs):
+        raise LLMContentPolicyViolationError("Provider rejected the request")
+
+    async def afail(*args, **kwargs):
+        fail(*args, **kwargs)
+
+    monkeypatch.setattr(LLM, "generate", fail)
+    monkeypatch.setattr(LLM, "agenerate", afail)
+    convo = Conversation(
+        agent=Agent(llm=LLM(model="gpt-4o-mini")), workspace=str(tmp_path)
+    )
+    convo.send_message("Review PR #123 without editing it.")
+    original_id = convo.state.last_user_message_id
+    assert original_id is not None
+
+    if use_async:
+        await convo.agent.astep(convo, convo._on_event)
+    else:
+        convo.agent.step(convo, convo._on_event)
+
+    assert convo.state.last_user_message_id == original_id
+    feedback = convo.state.view.events[-1]
+    assert isinstance(feedback, MessageEvent)
+    assert feedback.source == "environment"
+    assert feedback.llm_message.role == "user"

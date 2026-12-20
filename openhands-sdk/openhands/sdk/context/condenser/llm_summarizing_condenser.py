@@ -19,6 +19,7 @@ from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
 from openhands.sdk.event.llm_convertible import SystemPromptEvent
+from openhands.sdk.event.llm_convertible.message import latest_user_message
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observe
@@ -355,7 +356,12 @@ class LLMSummarizingCondenser(RollingCondenser):
         forgetting_end = view.manipulation_indices.find_next(naive_end)
 
         # Extract events to forget using boundary-aware indices
-        forgotten_events = view[forgetting_start:forgetting_end]
+        user = latest_user_message(view.events)
+        forgotten_events = [
+            event
+            for event in view[forgetting_start:forgetting_end]
+            if event is not user
+        ]
 
         # Replacing a summary with a new summary frees no room, so under token
         # pressure the same range would be selected again on every step. Report
@@ -371,25 +377,30 @@ class LLMSummarizingCondenser(RollingCondenser):
         # Summary offset is the same as forgetting_start
         return forgotten_events, forgetting_start
 
+    @staticmethod
+    def _hard_reset_events(view: View) -> tuple[list[LLMConvertibleEvent], int]:
+        system_idx = _leading_system_prompt_index(view.events)
+        preserve = system_idx + 1 if system_idx is not None else 0
+        user = latest_user_message(view.events)
+        return [
+            event for event in view.events[preserve:] if event is not user
+        ], preserve
+
     @observe(ignore_inputs=["view", "agent_llm"])
     def hard_context_reset(
         self,
         view: View,
         agent_llm: LLM | None = None,  # noqa: ARG002
     ) -> Condensation | None:
-        """Perform a hard context reset by summarizing all events in the view.
+        """Summarize the view except the system prompt and latest user input.
 
         Depending on how the hard context reset is triggered, this may fail (e.g., if
         the view is too large for the summarizing LLM to handle). In that case, we keep
         trimming down the contents until a summary can be generated.
         """
-        # Preserve the leading SystemPromptEvent: it must stay at the head of the
-        # view so the request still opens with a system message. Summarize the
-        # events *after* it and insert the summary right behind it.
-        system_idx = _leading_system_prompt_index(view.events)
-        preserve = (system_idx + 1) if system_idx is not None else 0
-        forgotten_events = view.events[preserve:]
-        summary_offset = preserve
+        forgotten_events, summary_offset = self._hard_reset_events(view)
+        if not forgotten_events:
+            return None
 
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
@@ -405,7 +416,7 @@ class LLMSummarizingCondenser(RollingCondenser):
                 # If we haven't set a max_event_str_length yet, set it as the largest
                 # event string length.
                 if max_event_str_length is None:
-                    max_event_str_length = max(len(str(event)) for event in view.events)
+                    max_event_str_length = max(len(str(e)) for e in forgotten_events)
 
                 # Since the summarization failed, reduce the max_event_str_length by 20%
                 assert max_event_str_length is not None
@@ -537,11 +548,9 @@ class LLMSummarizingCondenser(RollingCondenser):
         agent_llm: LLM | None = None,  # noqa: ARG002
     ) -> Condensation | None:
         """Async variant of :meth:`hard_context_reset`."""
-        # Preserve the leading SystemPromptEvent (see hard_context_reset).
-        system_idx = _leading_system_prompt_index(view.events)
-        preserve = (system_idx + 1) if system_idx is not None else 0
-        forgotten_events = view.events[preserve:]
-        summary_offset = preserve
+        forgotten_events, summary_offset = self._hard_reset_events(view)
+        if not forgotten_events:
+            return None
 
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
@@ -555,7 +564,7 @@ class LLMSummarizingCondenser(RollingCondenser):
                 )
             except Exception as e:
                 if max_event_str_length is None:
-                    max_event_str_length = max(len(str(ev)) for ev in view.events)
+                    max_event_str_length = max(len(str(e)) for e in forgotten_events)
                 assert max_event_str_length is not None
                 max_event_str_length = int(
                     max_event_str_length * self.hard_context_reset_context_scaling

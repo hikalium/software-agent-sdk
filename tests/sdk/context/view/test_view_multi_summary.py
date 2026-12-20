@@ -1043,17 +1043,14 @@ def test_condensation_without_summary_no_summary_event_created() -> None:
     assert len(view.events) == 2, "Only Msg 0 and Msg 2 should remain"
 
 
-def test_empty_view_with_only_summaries() -> None:
-    """Test edge case where all regular events are forgotten, only summaries remain.
-
-    Verifies that a view can consist entirely of summary events.
-    """
+def test_entire_history_condensation_keeps_latest_user_input() -> None:
+    """Even a legacy discard-all condensation keeps the current request."""
     messages = [message_event(f"Msg {i}") for i in range(3)]
 
     condensation1 = Condensation(
         id="cond-1",
         forgotten_event_ids={messages[0].id, messages[1].id, messages[2].id},
-        summary="Only summary remains",
+        summary="History summary",
         summary_offset=0,
         llm_response_id="cond_1",
     )
@@ -1062,9 +1059,10 @@ def test_empty_view_with_only_summaries() -> None:
 
     view = View.from_events(events)
 
-    assert len(view.events) == 1
-    assert isinstance(view.events[0], CondensationSummaryEvent)
-    assert view.events[0].summary == "Only summary remains"
+    assert [event.id for event in view.events] == [
+        condensation1.summary_event.id,
+        messages[-1].id,
+    ]
 
 
 def test_forget_nonexistent_summary_is_noop() -> None:

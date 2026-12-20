@@ -6,6 +6,7 @@ from openhands.sdk.event.condenser import (
     CondensationRequest,
     CondensationSummaryEvent,
 )
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from tests.sdk.context.view.conftest import (
     create_action_event,
@@ -76,10 +77,9 @@ class TestAppendCondensation:
         )
         view.append_event(condensation)
 
-        assert len(view) == 1
-        assert view.events[0] is msgs[1]
+        assert view.events == [msgs[1], msgs[2]]
 
-    def test_condensation_forgets_all_events(self) -> None:
+    def test_condensation_cannot_forget_latest_user_input(self) -> None:
         view = View()
         msgs = [message_event(f"msg {i}") for i in range(3)]
         for msg in msgs:
@@ -91,8 +91,40 @@ class TestAppendCondensation:
         )
         view.append_event(condensation)
 
-        assert len(view) == 0
-        assert view.events == []
+        assert view.events == [msgs[-1]]
+
+    def test_replaying_old_compactions_preserves_failed_request(self) -> None:
+        old = message_event("What is a policy?")
+        latest = message_event("Review PR #123 as a policy. Do not edit it.")
+        feedback = message_event("Retry the model call.").model_copy(
+            update={"source": "environment"}
+        )
+        error = ConversationErrorEvent(
+            source="environment",
+            code="LLMContextWindowExceedError",
+            detail="Context window exhausted",
+        )
+        first = Condensation(
+            forgotten_event_ids={latest.id, feedback.id},
+            summary="Earlier discussion about policies",
+            summary_offset=2,
+            llm_response_id="summary-1",
+        )
+        second = Condensation(
+            forgotten_event_ids={first.summary_event.id},
+            summary="Earlier discussion, compacted again",
+            summary_offset=1,
+            llm_response_id="summary-2",
+        )
+
+        view = View.from_events([old, latest, feedback, error, first, second])
+
+        assert [event.id for event in view.events] == [
+            old.id,
+            second.summary_event.id,
+            latest.id,
+        ]
+        assert view.events[-1].to_llm_message() == latest.llm_message
 
     def test_condensation_on_empty_view(self) -> None:
         view = View()

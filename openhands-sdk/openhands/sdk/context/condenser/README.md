@@ -20,6 +20,11 @@ Since we can only add data to an append-only structure, we mark condensations wi
 
 Of course, now the agent cannot just grab all instances of `LLMConvertibleEvent` when communicating with the LLM. To capture "all events currently relevant to the LLM" we use the [`View`](../view/view.py) class, which does the work of applying condensation events as they come in. Views also maintain some metadata that ensures condensers don't accidentally forget critical events or insert summaries where they shouldn't.
 
+Every condensation path preserves the latest user request verbatim, including
+replay of older condensation events that marked that request for removal. This
+protection does not recreate previously condensed turns when a newer user message
+arrives, and it does not change the recorded conversation history.
+
 ## Triggering Condensation
 
 Condensation is triggered in two main cases:

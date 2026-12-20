@@ -4,6 +4,7 @@ from pydantic import Field
 from rich.text import Text
 
 from openhands.sdk.event.base import Event, LLMConvertibleEvent
+from openhands.sdk.event.llm_convertible.message import latest_user_message
 from openhands.sdk.event.types import EventID, SourceType
 from openhands.sdk.llm import Message, TextContent
 
@@ -81,19 +82,42 @@ class Condensation(Event):
         """Checks if both summary and summary_offset are present."""
         return self.summary is not None and self.summary_offset is not None
 
+    def preserving_latest_user_message(
+        self, events: list[LLMConvertibleEvent]
+    ) -> Condensation:
+        """Keep the exact request even when replaying an older condensation."""
+        user = latest_user_message(events)
+        if user is None or user.id not in self.forgotten_event_ids:
+            return self
+
+        forgotten = self.forgotten_event_ids - {user.id}
+        offset = self.summary_offset
+        if offset is not None:
+            # The summary should precede the restored user request, not replace
+            # it as the last user-role instruction in this part of the view.
+            user_position = sum(
+                event.id not in forgotten for event in events[: events.index(user)]
+            )
+            offset = min(offset, user_position)
+        return self.model_copy(
+            update={"forgotten_event_ids": forgotten, "summary_offset": offset}
+        )
+
     def apply(self, events: list[LLMConvertibleEvent]) -> list[LLMConvertibleEvent]:
         """Applies the condensation to a list of events.
 
-        This method removes events that are marked to be forgotten and returns a new
-        list of events. If the summary metadata is present (both summary and offset),
+        This method removes events that are marked to be forgotten, protecting the
+        latest user message, and returns a new list. If the summary metadata is present,
         the corresponding CondensationSummaryEvent will be inserted at the specified
         offset _after_ the forgotten events have been removed.
         """
-        output = [event for event in events if event.id not in self.forgotten_event_ids]
-        if self.has_summary_metadata:
-            assert self.summary_offset is not None
-            summary_event = self.summary_event
-            output.insert(self.summary_offset, summary_event)
+        applied = self.preserving_latest_user_message(events)
+        output = [
+            event for event in events if event.id not in applied.forgotten_event_ids
+        ]
+        if applied.has_summary_metadata:
+            assert applied.summary_offset is not None
+            output.insert(applied.summary_offset, applied.summary_event)
         return output
 
 

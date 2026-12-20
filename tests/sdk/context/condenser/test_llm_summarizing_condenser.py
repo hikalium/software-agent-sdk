@@ -1129,6 +1129,46 @@ def _applied_messages(condensation: Condensation, view: View) -> list[Message]:
     return LLMConvertibleEvent.events_to_messages(applied)
 
 
+def test_token_pressure_preserves_original_latest_instruction(mock_llm: LLM) -> None:
+    def count(messages, **kwargs):
+        return sum(
+            len(content.text)
+            for message in messages
+            for content in message.content
+            if isinstance(content, TextContent)
+        )
+
+    cast(MagicMock, mock_llm.get_token_count).side_effect = count
+    cast(Any, mock_llm).effective_max_input_tokens = 120
+    condenser = LLMSummarizingCondenser(llm=mock_llm, max_tokens=120, max_size=240)
+    previous = message_event("Describe policies in general.")
+    latest = message_event("Assess PR #123. Do not modify any files.")
+    feedback = message_event("The previous model call failed.").model_copy(
+        update={"source": "environment"}
+    )
+    view = View.from_events(
+        [
+            _system_prompt_event(),
+            previous,
+            message_event("Earlier policy discussion. " * 20).model_copy(
+                update={"source": "agent"}
+            ),
+            latest,
+            feedback,
+        ]
+    )
+
+    result = condenser.condense(view, agent_llm=mock_llm)
+
+    assert isinstance(result, Condensation)
+    assert latest.id not in result.forgotten_event_ids
+    assert feedback.id in result.forgotten_event_ids
+    assert (
+        _applied_messages(result, view)[-1].content[-1]
+        == latest.llm_message.content[-1]
+    )
+
+
 def test_hard_context_reset_preserves_leading_system_prompt(mock_llm: LLM) -> None:
     """A hard context reset must keep the SystemPromptEvent at the head.
 
@@ -1162,6 +1202,8 @@ def test_hard_context_reset_preserves_leading_system_prompt(mock_llm: LLM) -> No
     assert events[0].id not in result.forgotten_event_ids
     messages = _applied_messages(result, view)
     assert messages[0].role == "system"
+    assert view.events[-1].id not in result.forgotten_event_ids
+    assert messages[-1].content[-1] == view.events[-1].to_llm_message().content[-1]
 
 
 @pytest.mark.asyncio
@@ -1186,6 +1228,8 @@ async def test_ahard_context_reset_preserves_leading_system_prompt(
     assert events[0].id not in result.forgotten_event_ids
     messages = _applied_messages(result, view)
     assert messages[0].role == "system"
+    assert view.events[-1].id not in result.forgotten_event_ids
+    assert messages[-1].content[-1] == view.events[-1].to_llm_message().content[-1]
 
 
 def test_condensation_with_keep_first_zero_keeps_system_first(mock_llm: LLM) -> None:

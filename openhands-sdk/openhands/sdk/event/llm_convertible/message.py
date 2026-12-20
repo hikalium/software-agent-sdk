@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import copy
 from collections.abc import Sequence
 from typing import ClassVar
@@ -20,6 +22,18 @@ from openhands.sdk.llm import (
     ThinkingBlock,
     content_to_str,
 )
+
+
+def latest_user_message(events: Sequence[LLMConvertibleEvent]) -> MessageEvent | None:
+    """Find the latest actual user input, not user-role SDK feedback."""
+    return next(
+        (
+            event
+            for event in reversed(events)
+            if isinstance(event, MessageEvent) and event.source == "user"
+        ),
+        None,
+    )
 
 
 class MessageEvent(LLMConvertibleEvent):

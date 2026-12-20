@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from logging import getLogger
 from typing import overload
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from openhands.sdk.context.view.manipulation_indices import ManipulationIndices
 from openhands.sdk.context.view.properties import ALL_PROPERTIES
@@ -12,9 +12,12 @@ from openhands.sdk.event import (
     Condensation,
     CondensationRequest,
     LLMConvertibleEvent,
+    MessageEvent,
     ReactionEvent,
 )
 from openhands.sdk.event.base import Event
+from openhands.sdk.event.llm_convertible.message import latest_user_message
+from openhands.sdk.event.types import EventID
 
 
 logger = getLogger(__name__)
@@ -32,6 +35,8 @@ class View(BaseModel):
 
     unhandled_condensation_request: bool = False
     """Whether there is an unhandled condensation request in the view."""
+
+    _retained_legacy_user_id: EventID | None = PrivateAttr(default=None)
 
     def __len__(self) -> int:
         return len(self.events)
@@ -120,6 +125,9 @@ class View(BaseModel):
             # already reflect the events seen by the agent up to that point. We can
             # therefore apply the condensation semantics directly to the stored events.
             case Condensation():
+                user = latest_user_message(self.events)
+                if user is not None and user.id in event.forgotten_event_ids:
+                    self._retained_legacy_user_id = user.id
                 self.events = event.apply(self.events)
                 self.unhandled_condensation_request = False
 
@@ -129,6 +137,18 @@ class View(BaseModel):
             # The agent's own reactions: its react call is already in view.
             case ReactionEvent(source="agent"):
                 pass
+
+            case MessageEvent(source="user"):
+                # An old compaction selected this earlier message for removal.
+                # Restoring it is only necessary while it is the current request.
+                if self._retained_legacy_user_id is not None:
+                    self.events = [
+                        item
+                        for item in self.events
+                        if item.id != self._retained_legacy_user_id
+                    ]
+                    self._retained_legacy_user_id = None
+                self.events.append(event)
 
             case LLMConvertibleEvent():
                 self.events.append(event)

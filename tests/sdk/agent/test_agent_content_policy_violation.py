@@ -2,7 +2,7 @@
 
 See https://github.com/OpenHands/software-agent-sdk/issues/3798. An Anthropic
 output content-policy block surfaces as ``LLMContentPolicyViolationError``. The
-agent should emit a non-fatal user nudge and return so the run loop continues,
+agent should emit a non-fatal environment nudge and return so the run loop continues,
 rather than letting it escape ``step``/``astep`` and become a fatal
 ``ConversationErrorEvent``.
 """
@@ -46,7 +46,8 @@ def _content_policy_nudges(events: list) -> list[MessageEvent]:
         e
         for e in events
         if isinstance(e, MessageEvent)
-        and e.source == "user"
+        and e.source == "environment"
+        and e.llm_message.role == "user"
         and any(
             "content filter" in getattr(c, "text", "") for c in e.llm_message.content
         )

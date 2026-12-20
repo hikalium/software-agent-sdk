@@ -19,14 +19,16 @@ if TYPE_CHECKING:
 
 def truncated_before_output_budget(response: LLMResponse) -> tuple[int, int] | None:
     """A cutoff with no usable reply, before the requested output limit."""
+    budget = response.requested_output_tokens
+    if not isinstance(budget, int) or budget <= 0:
+        return None
     if response.message.tool_calls or any(
         isinstance(part, TextContent) and part.text.strip()
         for part in response.message.content
     ):
         return None
     usage = response.length_limited_usage
-    budget = response.requested_output_tokens
-    if usage is None or not isinstance(budget, int) or usage[1] >= budget:
+    if usage is None or usage[1] >= budget:
         return None
     return usage
 
@@ -60,8 +62,7 @@ def apply_recovery_compaction(
 
     events = state.view.events
     protected = {ev.id for ev in events if isinstance(ev, SystemPromptEvent)}
-    if state.last_user_message_id is not None:
-        protected.add(state.last_user_message_id)
+    result = result.preserving_latest_user_message(events)
     forgotten = result.forgotten_event_ids - protected
     result = result.model_copy(update={"forgotten_event_ids": forgotten})
 

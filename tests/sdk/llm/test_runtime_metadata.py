@@ -17,7 +17,7 @@ import pytest
 
 from openhands.sdk.llm import LLM, Message, ModelRuntimeMetadata, TextContent
 from openhands.sdk.llm.utils import runtime_metadata as rm
-from openhands.sdk.llm.utils.providers import openrouter as orm
+from openhands.sdk.llm.utils.providers import ollama, openrouter as orm
 
 
 PAYLOAD = {
@@ -85,6 +85,29 @@ def _patch_async_factory(handler):
         return original(transport=httpx.MockTransport(handler), **kwargs)
 
     return factory
+
+
+@pytest.mark.parametrize("model", ["openai/qwen3.8:27b", "ollama_chat/qwen3.8:27b"])
+@pytest.mark.asyncio
+async def test_ollama_uses_allocated_context_of_running_model(monkeypatch, model):
+    llm = LLM(model=model, base_url="http://ollama.invalid:11434/v1")
+    running_models = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://ollama.invalid:11434/api/ps"
+        return httpx.Response(200, json={"models": running_models})
+
+    monkeypatch.setattr(ollama.httpx, "AsyncClient", _patch_async_factory(handler))
+    assert await llm.aresolve_runtime_metadata() is None
+    running_models.extend(
+        [
+            {"name": "unrelated-model:latest", "context_length": 8192},
+            {"model": "qwen3.8:27b", "context_length": 32768},
+        ]
+    )
+    metadata = await llm.aresolve_runtime_metadata(force=True)
+    assert metadata and metadata.confidence == "exact"
+    assert llm.effective_max_input_tokens == 32768
 
 
 # ---------------------------------------------------------------------------

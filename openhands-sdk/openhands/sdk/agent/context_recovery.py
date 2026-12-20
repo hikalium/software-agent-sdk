@@ -1,0 +1,82 @@
+"""Bounded recovery from provider-reported context exhaustion."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from openhands.sdk.context.condenser.utils import get_total_token_count
+from openhands.sdk.context.view import View
+from openhands.sdk.event import Condensation, CondensationRequest, SystemPromptEvent
+from openhands.sdk.llm import TextContent
+from openhands.sdk.llm.exceptions import LLMContextWindowExceedError
+
+
+if TYPE_CHECKING:
+    from openhands.sdk.conversation import ConversationCallbackType, ConversationState
+    from openhands.sdk.event import LLMConvertibleEvent
+    from openhands.sdk.llm import LLM, LLMResponse
+
+
+def truncated_before_output_budget(response: LLMResponse) -> tuple[int, int] | None:
+    """A cutoff with no usable reply, before the requested output limit."""
+    if response.message.tool_calls or any(
+        isinstance(part, TextContent) and part.text.strip()
+        for part in response.message.content
+    ):
+        return None
+    usage = response.length_limited_usage
+    budget = response.requested_output_tokens
+    if usage is None or not isinstance(budget, int) or usage[1] >= budget:
+        return None
+    return usage
+
+
+def fills_context_window(usage: tuple[int, int], limit: int | None) -> bool:
+    # Some providers omit a few template or stop tokens from their usage.
+    return limit is not None and abs(sum(usage) - limit) <= min(1024, limit // 100)
+
+
+def recovery_error(detail: str) -> LLMContextWindowExceedError:
+    return LLMContextWindowExceedError(
+        f"The model ran out of context. {detail} "
+        "Try Compact context, shorten the latest input, or switch to a model "
+        "with a larger context window before resuming."
+    )
+
+
+def _serialized_message_size(events: list[LLMConvertibleEvent]) -> int:
+    return sum(len(event.to_llm_message().model_dump_json()) for event in events)
+
+
+def apply_recovery_compaction(
+    state: ConversationState,
+    result: View | Condensation,
+    llm: LLM,
+    on_event: ConversationCallbackType,
+) -> View:
+    """Commit a compaction only if the next request will be smaller."""
+    if not isinstance(result, Condensation):
+        raise recovery_error("The condenser could not compact the conversation.")
+
+    events = state.view.events
+    protected = {ev.id for ev in events if isinstance(ev, SystemPromptEvent)}
+    if state.last_user_message_id is not None:
+        protected.add(state.last_user_message_id)
+    forgotten = result.forgotten_event_ids - protected
+    result = result.model_copy(update={"forgotten_event_ids": forgotten})
+
+    compacted = result.apply(events)
+    old_tokens = get_total_token_count(events, llm)
+    new_tokens = get_total_token_count(compacted, llm)
+    if old_tokens and new_tokens:
+        shrunk = old_tokens - new_tokens >= max(1, min(1024, old_tokens // 20))
+    else:
+        # A custom model may not have a tokenizer known to the SDK.
+        old_size = _serialized_message_size(events)
+        shrunk = _serialized_message_size(compacted) <= old_size * 0.95
+    if not forgotten or not shrunk:
+        raise recovery_error("Compaction did not free enough context to retry.")
+
+    on_event(CondensationRequest())
+    on_event(result)
+    return View(events=compacted)

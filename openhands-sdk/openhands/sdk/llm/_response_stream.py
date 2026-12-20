@@ -13,6 +13,7 @@ from litellm.types.llms.openai import (
     ReasoningSummaryTextDeltaEvent,
     RefusalDeltaEvent,
     ResponseCompletedEvent,
+    ResponseIncompleteEvent,
     ResponsesAPIStreamEvents,
 )
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -48,8 +49,11 @@ class _GenericOutputItemEvent(BaseModel):
     item: object = None
 
 
+ResponseEndEvent = ResponseCompletedEvent | ResponseIncompleteEvent
+
+
 ResponseStreamEvent = (
-    ResponseCompletedEvent
+    ResponseEndEvent
     | OutputTextDeltaEvent
     | RefusalDeltaEvent
     | ReasoningSummaryTextDeltaEvent
@@ -97,12 +101,12 @@ async def aclose_responses_stream(stream: object) -> None:
 
 
 def completed_response(
-    stream: object, observed: ResponseCompletedEvent | None = None
-) -> ResponseCompletedEvent | None:
+    stream: object, observed: ResponseEndEvent | None = None
+) -> ResponseEndEvent | None:
     if isinstance(stream, _CompletionSource):
         completion = stream.completed_response
         if completion is not None:
-            if not isinstance(completion, ResponseCompletedEvent):
+            if not isinstance(completion, ResponseEndEvent):
                 raise LLMNoResponseError(
                     f"Unexpected completed event: {type(completion)}"
                 )
@@ -115,6 +119,7 @@ def _response_event(event: object) -> ResponseStreamEvent | None:
         event,
         (
             ResponseCompletedEvent,
+            ResponseIncompleteEvent,
             OutputTextDeltaEvent,
             RefusalDeltaEvent,
             ReasoningSummaryTextDeltaEvent,

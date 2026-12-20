@@ -12,6 +12,12 @@ from pydantic import Field, PrivateAttr, ValidationError, model_validator
 import openhands.sdk.security.analyzer as analyzer
 import openhands.sdk.security.risk as risk
 from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.agent.context_recovery import (
+    apply_recovery_compaction,
+    fills_context_window,
+    recovery_error,
+    truncated_before_output_budget,
+)
 from openhands.sdk.agent.critic_mixin import CriticMixin
 from openhands.sdk.agent.parallel_executor import (
     ParallelToolExecutor,
@@ -78,6 +84,7 @@ from openhands.sdk.llm.exceptions import (
     LLMMalformedConversationHistoryError,
 )
 from openhands.sdk.llm.router.base import RouterLLM
+from openhands.sdk.llm.utils.providers.ollama import is_ollama_runtime_route
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import (
     maybe_init_laminar,
@@ -93,6 +100,8 @@ from openhands.sdk.tool import (
 
 
 if TYPE_CHECKING:
+    from openhands.sdk.context.condenser.base import CondenserBase
+    from openhands.sdk.context.view import View
     from openhands.sdk.llm.llm import LLMCallContext
     from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.mcp.tool import MCPToolDefinition
@@ -578,6 +587,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             )
     """
 
+    auto_compact_on_context_exhaustion: bool = Field(
+        default=True,
+        description="Compact conversation history and retry on context exhaustion.",
+    )
     persona: str | None = Field(
         default=None,
         description=(
@@ -891,6 +904,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         conversation: LocalConversation,
         on_event: ConversationCallbackType,
         stream: StreamContext,
+        *,
+        retry_view: View | None = None,
     ) -> None:
         state = conversation.state
         # Check for pending actions (implicit confirmation)
@@ -932,7 +947,9 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = prepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
+            state.view if retry_view is None else retry_view,
+            condenser=self.condenser if retry_view is None else None,
+            llm=self.llm,
         )
 
         # Process condensation event before agent sampels another action
@@ -987,6 +1004,18 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 on_token=stream.token_callback,
                 call_context=call_context,
             )
+            if self.auto_compact_on_context_exhaustion and (
+                usage := truncated_before_output_budget(llm_response)
+            ):
+                limit = llm_response.context_window
+                if limit is None and is_ollama_runtime_route(self.llm):
+                    # A cold model may not have appeared in /api/ps before this call.
+                    self.llm.resolve_runtime_metadata(force=True)
+                    limit = self.llm.effective_max_input_tokens
+                if fills_context_window(usage, limit):
+                    raise recovery_error(
+                        "The response was cut off before it could reply."
+                    )
         except FunctionCallValidationError as e:
             logger.warning(f"LLM generated malformed function call: {e}")
             error_message = MessageEvent(
@@ -1049,19 +1078,17 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             )
             raise e
         except LLMContextWindowExceedError as e:
-            # If condenser is available and handles requests, trigger condensation
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised context window exceeded error, triggering condensation"
-                )
-                on_event(CondensationRequest())
-                return
-            # No condenser available or doesn't handle requests; log helpful warning
-            self._log_context_window_exceeded_warning()
-            raise e
+            condenser = self._context_recovery_condenser(e, retry_view=retry_view)
+            forced_view = state.view.model_copy(
+                update={"unhandled_condensation_request": True}
+            )
+            try:
+                result = condenser.condense(forced_view, agent_llm=self.llm)
+            except Exception as exc:
+                raise recovery_error("Automatic compaction failed.") from exc
+            compacted = apply_recovery_compaction(state, result, self.llm, on_event)
+            self._step(conversation, on_event, stream, retry_view=compacted)
+            return
 
         # LLMResponse already contains the converted message and metrics snapshot
         message: Message = llm_response.message
@@ -1117,6 +1144,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         conversation: LocalConversation,
         on_event: ConversationCallbackType,
         stream: StreamContext,
+        *,
+        retry_view: View | None = None,
     ) -> None:
         state = conversation.state
         # Check for pending actions (implicit confirmation)
@@ -1153,7 +1182,9 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = await aprepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
+            state.view if retry_view is None else retry_view,
+            condenser=self.condenser if retry_view is None else None,
+            llm=self.llm,
         )
 
         if isinstance(_messages_or_condensation, Condensation):
@@ -1197,6 +1228,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
+        user_message_id = state.last_user_message_id
         try:
             # Release the state lock for just the network wait so send_message()
             # and state snapshots aren't blocked for the whole response. No-op
@@ -1211,6 +1243,17 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     on_token=stream.token_callback,
                     call_context=call_context,
                 )
+                if self.auto_compact_on_context_exhaustion and (
+                    usage := truncated_before_output_budget(llm_response)
+                ):
+                    limit = llm_response.context_window
+                    if limit is None and is_ollama_runtime_route(self.llm):
+                        await self.llm.aresolve_runtime_metadata(force=True)
+                        limit = self.llm.effective_max_input_tokens
+                    if fills_context_window(usage, limit):
+                        raise recovery_error(
+                            "The response was cut off before it could reply."
+                        )
         except FunctionCallValidationError as e:
             logger.warning(f"LLM generated malformed function call: {e}")
             error_message = MessageEvent(
@@ -1275,20 +1318,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             )
             raise e
         except LLMContextWindowExceedError as e:
-            # If condenser is available and handles requests, trigger
-            # condensation
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised context window exceeded error, triggering condensation"
-                )
-                on_event(CondensationRequest())
+            if user_message_id != state.last_user_message_id:
                 return
-            # No condenser available; log helpful warning
-            self._log_context_window_exceeded_warning()
-            raise e
+            condenser = self._context_recovery_condenser(e, retry_view=retry_view)
+            forced_view = state.view.model_copy(
+                update={"unhandled_condensation_request": True}
+            )
+            try:
+                result = await condenser.acondense(forced_view, agent_llm=self.llm)
+            except Exception as exc:
+                raise recovery_error("Automatic compaction failed.") from exc
+            compacted = apply_recovery_compaction(state, result, self.llm, on_event)
+            await self._astep(conversation, on_event, stream, retry_view=compacted)
+            return
 
         message: Message = llm_response.message
         response_type = classify_response(message)
@@ -1334,6 +1376,20 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     response_type=response_type,
                     mask_secrets=False,
                 )
+
+    def _context_recovery_condenser(
+        self, error: LLMContextWindowExceedError, *, retry_view: View | None
+    ) -> CondenserBase:
+        if not self.auto_compact_on_context_exhaustion:
+            raise error
+        if retry_view is not None:
+            raise recovery_error(
+                "The compacted conversation still does not fit."
+            ) from error
+        if self.condenser is None or not self.condenser.handles_condensation_requests():
+            self._log_context_window_exceeded_warning()
+            raise recovery_error("Automatic compaction is unavailable.") from error
+        return self.condenser
 
     def _requires_user_confirmation(
         self,

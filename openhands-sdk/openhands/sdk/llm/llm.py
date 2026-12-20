@@ -47,6 +47,7 @@ from pydantic_core import PydanticSerializationError
 from openhands.sdk.llm._chat_transport import ChatTransport
 from openhands.sdk.llm._response_stream import (
     OutputItemEvent,
+    ResponseEndEvent,
     ResponseStreamEvent,
     aclose_responses_stream,
     async_response_events,
@@ -127,7 +128,6 @@ from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ReasoningSummaryTextDeltaEvent,
     RefusalDeltaEvent,
-    ResponseCompletedEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
@@ -161,6 +161,11 @@ from openhands.sdk.llm.exceptions import (
 )
 from openhands.sdk.llm.llm_response import LLMResponse
 from openhands.sdk.llm.llm_session import LLMSession
+from openhands.sdk.llm.local_archive import (
+    archive_attempt,
+    record_chunk,
+    record_response,
+)
 from openhands.sdk.llm.message import (
     Message,
     TextContent,
@@ -290,7 +295,10 @@ def _restore_query_on_retry(messages, telemetry_ctx):
             if previous is not None:
                 # Only this call's formatted payload changes. Keep all tool
                 # results and leave the saved conversation and retry budget intact.
-                reminder = "Continue the current request from the tool results above. Do not repeat completed actions."
+                reminder = (
+                    "Continue the current request from the tool results above. "
+                    "Do not repeat completed actions."
+                )
                 content = previous.get("content")
                 if isinstance(content, str) and content.strip():
                     reminder += "\nEarlier user message for reference:\n" + content
@@ -1440,6 +1448,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         *,
         attempt_id: str | None = None,
         provider_usage: ProviderUsage | None = None,
+        requested_output_tokens: int | None = None,
     ) -> LLMResponse:
         """Convert a raw :class:`ModelResponse` into an :class:`LLMResponse`."""
         if session is None:
@@ -1458,6 +1467,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             raw_response=resp,
             attempt_id=attempt_id,
             provider_usage=provider_usage,
+            context_window=self.effective_max_input_tokens,
+            requested_output_tokens=requested_output_tokens,
         )
 
     def _build_responses_result(
@@ -1467,6 +1478,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         *,
         attempt_id: str | None = None,
         provider_usage: ProviderUsage | None = None,
+        requested_output_tokens: int | None = None,
     ) -> LLMResponse:
         """Convert a raw :class:`ResponsesAPIResponse` into an :class:`LLMResponse`."""
         if session is None:
@@ -1478,6 +1490,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             raw_response=resp,
             attempt_id=attempt_id,
             provider_usage=provider_usage,
+            context_window=self.effective_max_input_tokens,
+            requested_output_tokens=requested_output_tokens,
         )
 
     def _build_responses_call_kwargs(
@@ -1571,7 +1585,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
     def _finalize_stream_response(
         self,
-        completed_response: ResponseCompletedEvent | None,
+        completed_response: ResponseEndEvent | None,
         collected_output_items: list[Any],
         session: LLMSession | None = None,
         *,
@@ -1589,7 +1603,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             raise LLMNoResponseError(
                 "Responses stream finished without a completed response"
             )
-        if not isinstance(completed_response, ResponseCompletedEvent):
+        if not isinstance(completed_response, ResponseEndEvent):
             raise LLMNoResponseError(
                 f"Unexpected completed event: {type(completed_response)}"
             )
@@ -2188,7 +2202,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         try:
             result, attempt_id, provider_usage = _one_attempt()
             return self._build_completion_result(
-                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+                result,
+                session,
+                attempt_id=attempt_id,
+                provider_usage=provider_usage,
+                requested_output_tokens=call_kwargs.get("max_completion_tokens")
+                or call_kwargs.get("max_tokens"),
             )
         except Exception as e:
             # If the prompt cache content is too small for the provider's
@@ -2337,7 +2356,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         try:
             result, attempt_id, provider_usage = await _one_attempt()
             return self._build_completion_result(
-                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+                result,
+                session,
+                attempt_id=attempt_id,
+                provider_usage=provider_usage,
+                requested_output_tokens=call_kwargs.get("max_completion_tokens")
+                or call_kwargs.get("max_tokens"),
             )
         except Exception as e:
             # If the prompt cache content is too small for the provider's
@@ -2536,7 +2560,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 try:
                     for event in response_events(ret):
                         record_fragment(event)
-                        if isinstance(event, ResponseCompletedEvent):
+                        if isinstance(event, ResponseEndEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
                             event, emit_deltas=stream_callback is not None
@@ -2565,7 +2589,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         try:
             result, attempt_id, provider_usage = _one_attempt()
             return self._build_responses_result(
-                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+                result,
+                session,
+                attempt_id=attempt_id,
+                provider_usage=provider_usage,
+                requested_output_tokens=call_kwargs.get("max_output_tokens"),
             )
         except Exception as e:
             # If the prompt cache content is too small for the provider's
@@ -2758,7 +2786,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                             self._aiter_with_idle_timeout(ret)
                         ):
                             record_fragment(event)
-                            if isinstance(event, ResponseCompletedEvent):
+                            if isinstance(event, ResponseEndEvent):
                                 completed_response = event
                             output_item, delta_chunk = self._process_stream_event(
                                 event, emit_deltas=stream_cb is not None
@@ -2778,7 +2806,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                         close_responses_stream(ret)
                     for event in events:
                         record_fragment(event)
-                        if isinstance(event, ResponseCompletedEvent):
+                        if isinstance(event, ResponseEndEvent):
                             completed_response = event
                         output_item, delta_chunk = self._process_stream_event(
                             event, emit_deltas=stream_cb is not None
@@ -2805,7 +2833,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         try:
             result, attempt_id, provider_usage = await _one_attempt()
             return self._build_responses_result(
-                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+                result,
+                session,
+                attempt_id=attempt_id,
+                provider_usage=provider_usage,
+                requested_output_tokens=call_kwargs.get("max_output_tokens"),
             )
         except Exception as e:
             # If the prompt cache content is too small for the provider's

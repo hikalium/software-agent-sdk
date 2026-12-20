@@ -142,6 +142,15 @@ def detect_provider(llm: LLM) -> ProviderResolver | None:
     base_url = llm.base_url or ""
     if model.startswith("openrouter/") or "openrouter.ai" in base_url:
         return _openrouter_resolver()
+    # Ollama's native routes and conventional OpenAI-compatible endpoint.
+    if base_url or model.startswith(("ollama/", "ollama_chat/")):
+        from openhands.sdk.llm.utils.providers.ollama import (
+            aresolve_ollama,
+            is_ollama_runtime_route,
+        )
+
+        if is_ollama_runtime_route(llm):
+            return aresolve_ollama
     return None
 
 

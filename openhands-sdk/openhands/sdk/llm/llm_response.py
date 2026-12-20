@@ -10,7 +10,7 @@ from typing import ClassVar
 
 from litellm import ResponsesAPIResponse
 from litellm.types.utils import ModelResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.sdk.llm.message import Message
 from openhands.sdk.llm.utils.metrics import MetricsSnapshot
@@ -49,6 +49,8 @@ class LLMResponse(BaseModel):
     raw_response: ModelResponse | ResponsesAPIResponse
     attempt_id: str | None = None
     provider_usage: ProviderUsage | None = None
+    context_window: int | None = Field(default=None, exclude=True)
+    requested_output_tokens: int | None = Field(default=None, exclude=True)
 
     model_config: ClassVar[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
 
@@ -56,6 +58,35 @@ class LLMResponse(BaseModel):
     def continues_turn(self) -> bool:
         """Whether the provider explicitly marked this reply nonfinal."""
         return (self.raw_response.model_extra or {}).get("end_turn") is False
+
+    @property
+    def length_limited_usage(self) -> tuple[int, int] | None:
+        """Input/output usage for a length-limited reply, when reported."""
+        raw = self.raw_response
+        if isinstance(raw, ModelResponse):
+            if not raw.choices or raw.choices[0].finish_reason != "length":
+                return None
+            usage = raw.get("usage")
+            if usage is None:
+                return None
+            counts = (
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+            )
+        else:
+            details = raw.incomplete_details
+            if raw.status != "incomplete" or (
+                details is None or details.reason != "max_output_tokens"
+            ):
+                return None
+            if raw.usage is None:
+                return None
+            counts = (raw.usage.input_tokens, raw.usage.output_tokens)
+        input_tokens, output_tokens = counts
+        if isinstance(input_tokens, int) and isinstance(output_tokens, int):
+            if input_tokens > 0 and output_tokens >= 0:
+                return input_tokens, output_tokens
+        return None
 
     @property
     def id(self) -> str:

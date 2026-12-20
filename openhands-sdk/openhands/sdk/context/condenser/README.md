@@ -28,6 +28,20 @@ Condensation is triggered in two main cases:
 
 The condensation requests can be made by a user (see [`Conversation.condense`](../../conversation/base.py)) or by the agent. Agents will request a condensation when they detect issues with the context window. These issues vary by model and provider -- we do our best to capture as many cases as possible in [`is_context_window_exceeded`](../../llm/exceptions/classifier.py).
 
+### Automatic recovery
+
+OpenHands agents with a request-capable condenser compact and retry when a model
+reports context exhaustion. This also covers a length-limited reply with no
+usable content when the provider reports usage near the model's actual context
+window and below the requested output budget. A plain output limit does not
+trigger compaction. Recovery retries the failed model call once, only if the new
+input is smaller. It preserves the latest user instruction and the original event
+log. It does not re-execute tools.
+
+To opt out, set `condenser.auto_compact_on_context_exhaustion` to `false` in the
+OpenHands agent settings, or pass `auto_compact_on_context_exhaustion=False`
+to a programmatic `Agent`. Manual and proactive condensation still work.
+
 ## Handling Failure
 
 Condensation is not always possible. The LLM expects a certain structure to the messages (see the [view properties](../view/properties/) and the [API compliance tests](../../../../../tests/integration/tests/)), and sometimes the default condensation strategy will necessarily violate that structure.

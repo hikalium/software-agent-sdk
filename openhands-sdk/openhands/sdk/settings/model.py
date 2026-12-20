@@ -199,6 +199,21 @@ class CondenserSettings(BaseModel):
             ).model_dump()
         },
     )
+    auto_compact_on_context_exhaustion: bool = Field(
+        default=True,
+        description=(
+            "Automatically compact the conversation and retry once when the "
+            "model runs out of context. Does not affect manual or proactive "
+            "compaction."
+        ),
+        json_schema_extra={
+            SETTINGS_METADATA_KEY: SettingsFieldMetadata(
+                label="Auto-compact when context runs out",
+                prominence=SettingProminence.CRITICAL,
+                depends_on=("enabled",),
+            ).model_dump()
+        },
+    )
     max_size: int = Field(
         default=240,
         ge=20,
@@ -315,7 +330,7 @@ class LLMSummarizingCondenserSettings(CondenserSettings):
 
         condenser_llm = llm.model_copy(update={"usage_id": "condenser"})
         condenser_kwargs = self.model_dump(
-            exclude={"enabled", "condenser_kind"},
+            exclude={"enabled", "condenser_kind", "auto_compact_on_context_exhaustion"},
             exclude_none=True,
         )
         # If the user didn't explicitly configure a condenser token limit, inherit
@@ -1765,6 +1780,9 @@ class OpenHandsAgentSettings(AgentSettingsBase):
             agent_context=self.agent_context,
             persona=self.persona,
             condenser=condenser,
+            auto_compact_on_context_exhaustion=(
+                self.condenser.auto_compact_on_context_exhaustion
+            ),
             critic=self.build_critic(),
             tool_concurrency_limit=self.tool_concurrency_limit,
         )

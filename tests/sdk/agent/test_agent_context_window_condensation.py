@@ -128,7 +128,7 @@ class HandlesRequestsCondenser(CondenserBase):
 
 
 @pytest.mark.parametrize("force_responses", [True, False])
-def test_agent_triggers_condensation_request_when_ctx_exceeded_with_condenser(
+def test_agent_does_not_retry_when_condenser_cannot_shrink_context(
     force_responses: bool,
 ):
     llm = RaisingLLM(force_responses=force_responses)
@@ -142,9 +142,10 @@ def test_agent_triggers_condensation_request_when_ctx_exceeded_with_condenser(
     def on_event(e):
         seen.append(e)
 
-    agent.step(convo, on_event=on_event)
+    with pytest.raises(LLMContextWindowExceedError, match="could not compact"):
+        agent.step(convo, on_event=on_event)
 
-    assert any(isinstance(e, CondensationRequest) for e in seen)
+    assert not any(isinstance(e, CondensationRequest) for e in seen)
 
 
 @pytest.mark.parametrize("force_responses", [True, False])
@@ -347,7 +348,8 @@ def test_step_resolves_runtime_metadata_before_condensation(monkeypatch):
 
     monkeypatch.setattr(agent_mod, "prepare_llm_messages", spy)
 
-    agent.step(convo, on_event=lambda e: None)
+    with pytest.raises(LLMContextWindowExceedError, match="could not compact"):
+        agent.step(convo, on_event=lambda e: None)
 
     # Resolution must have run before prepare_llm_messages so the condenser /
     # condensation logic sees the route-aware context window on the first step.
@@ -373,7 +375,8 @@ async def test_astep_resolves_runtime_metadata_before_condensation(monkeypatch):
 
     monkeypatch.setattr(agent_mod, "aprepare_llm_messages", spy)
 
-    await agent.astep(convo, on_event=lambda e: None)
+    with pytest.raises(LLMContextWindowExceedError, match="could not compact"):
+        await agent.astep(convo, on_event=lambda e: None)
 
     assert observed.get("resolved") is True
     assert observed.get("limit") == 262144

@@ -15,6 +15,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
@@ -270,6 +271,33 @@ LLM_SECRET_FIELDS: Final[tuple[str, ...]] = (
 LLM_PROFILE_SCHEMA_VERSION: Final[int] = 1
 
 _T = TypeVar("_T")
+
+
+@contextmanager
+def _restore_query_on_retry(messages, telemetry_ctx):
+    """Some chat templates lose the user turn after long tool output."""
+    try:
+        yield
+    except InternalServerError as error:
+        if (
+            "no user query found in messages" in str(error).lower()
+            and messages
+            and messages[-1]["role"] == "tool"
+        ):
+            previous = next((m for m in reversed(messages) if m["role"] == "user"), None)
+            if previous is not None:
+                # Only this call's formatted payload changes. Keep all tool
+                # results and leave the saved conversation and retry budget intact.
+                reminder = "Continue the current request from the tool results above. Do not repeat completed actions."
+                content = previous.get("content")
+                if isinstance(content, str) and content.strip():
+                    reminder += "\nEarlier user message for reference:\n" + content
+                elif isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
+                    reminder += "\nEarlier user message for reference:\n" + content[0]["text"]
+                messages.append({"role": "user", "content": reminder})
+                telemetry_ctx["messages"] = messages.copy()
+                logger.info("Prepared a continuation message for the next LLM retry")
+        raise
 
 
 def __getattr__(name: str) -> Any:
@@ -2117,13 +2145,14 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
             transport = ChatTransport(on_body=raw_response_recorder())
-            resp = self._transport_call(
-                observer=transport,
-                messages=formatted_messages,
-                **final_kwargs,
-                enable_streaming=enable_streaming,
-                on_token=on_token,
-            )
+            with _restore_query_on_retry(formatted_messages, telemetry_ctx):
+                resp = self._transport_call(
+                    observer=transport,
+                    messages=formatted_messages,
+                    **final_kwargs,
+                    enable_streaming=enable_streaming,
+                    on_token=on_token,
+                )
             provider_usage = transport.bind(resp.id)
             resp = self._validate_chat_response(
                 resp,
@@ -2263,13 +2292,14 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
             transport = ChatTransport(on_body=raw_response_recorder())
-            resp = await self._atransport_call(
-                observer=transport,
-                messages=formatted_messages,
-                **final_kwargs,
-                enable_streaming=enable_streaming,
-                on_token=on_token,
-            )
+            with _restore_query_on_retry(formatted_messages, telemetry_ctx):
+                resp = await self._atransport_call(
+                    observer=transport,
+                    messages=formatted_messages,
+                    **final_kwargs,
+                    enable_streaming=enable_streaming,
+                    on_token=on_token,
+                )
             provider_usage = transport.bind(resp.id)
             resp = self._validate_chat_response(
                 resp,

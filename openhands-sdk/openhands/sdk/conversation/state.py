@@ -11,7 +11,10 @@ from pydantic import Field, PrivateAttr, model_validator
 
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.context.view import View
-from openhands.sdk.conversation.conversation_stats import ConversationStats
+from openhands.sdk.conversation.conversation_stats import (
+    ContextUsage,
+    ConversationStats,
+)
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.fifo_lock import FIFOLock
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
@@ -987,6 +990,31 @@ class ConversationState(OpenHandsModel):
             self._flush_deferred_save()
         finally:
             self._lock.release()
+
+    def set_context_usage(
+        self, per_turn_token: int | None, context_window: int = 0
+    ) -> None:
+        """Persist and publish a new meter reading without replacing the ledger."""
+        usage = (
+            ContextUsage(per_turn_token=per_turn_token, context_window=context_window)
+            if per_turn_token is not None
+            else None
+        )
+        if self.stats.context_usage == usage:
+            return
+        self.stats.context_usage = usage
+        self.stats.context_usage_revision += 1
+        self.save_soon()
+        callback = self._on_state_change
+        if callback is not None:
+            from openhands.sdk.event.conversation_state import (
+                ConversationStateUpdateEvent,
+            )
+
+            try:
+                callback(ConversationStateUpdateEvent(key="stats", value=self.stats))
+            except Exception:
+                logger.exception("Failed to publish context usage", exc_info=True)
 
     def locked(self) -> bool:
         """

@@ -164,7 +164,7 @@ from openhands.sdk.llm.llm_session import LLMSession
 from openhands.sdk.llm.local_archive import (
     archive_attempt,
     record_chunk,
-    record_response,
+    record_response as record_local_response,
 )
 from openhands.sdk.llm.message import (
     Message,
@@ -194,8 +194,6 @@ from openhands.sdk.llm.utils.openhands_provider import (
     litellm_call_kwargs,
 )
 from openhands.sdk.llm.utils.retry_mixin import RetryMixin, transient_error_condition
-from openhands.sdk.llm.local_archive import archive_attempt, record_chunk
-from openhands.sdk.llm.local_archive import record_response as record_local_response
 from openhands.sdk.llm.utils.telemetry import Telemetry
 from openhands.sdk.llm.utils.vertex_preflight import assert_vertex_sdk_available
 from openhands.sdk.logger import ENV_LOG_DIR, get_logger

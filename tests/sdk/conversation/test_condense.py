@@ -16,7 +16,8 @@ from openhands.sdk.context.view import View
 from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import LLMConvertibleEvent
+from openhands.sdk.event import Condensation, CondensationRequest, LLMConvertibleEvent
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import (
     ActionEvent,
     MessageEvent,
@@ -185,45 +186,86 @@ def test_local_conversation_condense_without_condenser(tmp_path, agent):
 def test_local_conversation_condense_with_condenser(
     mock_condense, tmp_path, agent_with_condenser
 ):
-    """condense adds CondensationRequest and runs the condenser when one is configured."""  # noqa: E501
-    # Mock the condenser to avoid actual LLM calls
-    from openhands.sdk.event.condenser import Condensation
-
-    # Return a Condensation event to simulate successful condensation
-    mock_condense.return_value = Condensation(
-        summary="Test summary", llm_response_id="test-response-id"
-    )
-
+    """Manual compaction updates the active context without running an agent turn."""
     conv = Conversation(
         agent=agent_with_condenser,
         persistence_dir=str(tmp_path),
         workspace=str(tmp_path),
     )
 
-    # Add some events to create history
-    conv.state.events.append(
-        MessageEvent(
-            source="user",
-            llm_message=Message(
-                role="user",
-                content=[TextContent(text="Hello, how are you?")],
-            ),
+    conv.send_message("Old material. " * 1_000)
+    conv.send_message("Keep this latest question.")
+    prompts = [
+        event for event in conv.state.view.events if isinstance(event, MessageEvent)
+    ]
+    ledger = conv.state.stats.get_metrics_for_usage("test-llm")
+    ledger.add_token_usage(4_000, 0, 0, 0, 128_000, "previous-response")
+    conv.state.set_context_usage(4_000, 128_000)
+
+    def progress():
+        return [
+            event.value
+            for event in conv.state.events
+            if isinstance(event, ConversationStateUpdateEvent)
+            and event.key == "context_compaction"
+        ]
+
+    def summarize(view: View, **_) -> Condensation:
+        assert view.unhandled_condensation_request
+        assert progress() == [{"status": "started"}]
+        return Condensation(
+            forgotten_event_ids={event.id for event in prompts},
+            summary="Summary of old material.",
+            summary_offset=1,
+            llm_response_id="test-response-id",
         )
+
+    mock_condense.side_effect = summarize
+    with patch.object(LLM, "generate") as generate:
+        conv.condense()
+    generate.assert_not_called()
+    mock_condense.assert_called_once()
+    assert any(isinstance(e, CondensationRequest) for e in conv.state.events)
+    assert prompts[0] not in conv.state.view.events
+    assert prompts[1] in conv.state.view.events
+    result = progress()[-1]
+    assert result["status"] == "completed"
+    assert result["before_tokens"] > result["after_tokens"] > 0
+    stats = conv.state.stats.model_dump(context={"use_snapshot": True})
+    assert stats["context_usage"]["per_turn_token"] == result["after_tokens"]
+    assert stats["context_usage_revision"] == 2
+    assert (
+        stats["usage_to_metrics"]["test-llm"]["accumulated_token_usage"][
+            "prompt_tokens"
+        ]
+        == 4_000
     )
 
-    # Call condense
-    conv.condense()
 
-    # Check that a CondensationRequest was added to the events
-    from openhands.sdk.event.condenser import CondensationRequest
+@patch.object(
+    LLMSummarizingCondenser, "condense", side_effect=RuntimeError("unavailable")
+)
+def test_manual_compaction_failure_does_not_leave_a_pending_request(
+    _mock_condense, tmp_path, agent_with_condenser
+):
+    conv = Conversation(
+        agent=agent_with_condenser,
+        persistence_dir=str(tmp_path),
+        workspace=str(tmp_path),
+    )
+    conv.send_message("Keep my request.")
+    before = list(conv.state.view.events)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        conv.condense()
 
-    condensation_requests = [
-        e for e in conv.state.events if isinstance(e, CondensationRequest)
-    ]
-    assert len(condensation_requests) == 1
-
-    # The condenser should have been called
-    mock_condense.assert_called_once()
+    assert list(conv.state.view.events) == before
+    assert not conv.state.view.unhandled_condensation_request
+    assert [
+        event.value["status"]
+        for event in conv.state.events
+        if isinstance(event, ConversationStateUpdateEvent)
+        and event.key == "context_compaction"
+    ] == ["started", "failed"]
 
 
 def test_local_conversation_condense_copies_llm_config(tmp_path):

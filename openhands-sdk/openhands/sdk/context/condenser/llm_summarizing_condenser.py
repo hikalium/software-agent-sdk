@@ -386,6 +386,29 @@ class LLMSummarizingCondenser(RollingCondenser):
             event for event in view.events[preserve:] if event is not user
         ], preserve
 
+    def _fit_summary_to_context(
+        self, result: Condensation, view: View, agent_llm: LLM | None
+    ) -> Condensation:
+        limit = self._effective_max_tokens(agent_llm)
+        if agent_llm is None or limit is None or not result.summary:
+            return result
+        if get_total_token_count(result.apply(view.events), agent_llm) <= limit:
+            return result
+
+        # A reset must not keep generating an oversized summary of the same
+        # history. Keep as much summary as fits beside the exact user prompt.
+        best = result.model_copy(update={"summary": None})
+        low, high = 1, len(result.summary) - 1
+        while low <= high:
+            mid = (low + high) // 2
+            candidate = result.model_copy(update={"summary": result.summary[:mid]})
+            if get_total_token_count(candidate.apply(view.events), agent_llm) <= limit:
+                best = candidate
+                low = mid + 1
+            else:
+                high = mid - 1
+        return best
+
     @observe(ignore_inputs=["view", "agent_llm"])
     def hard_context_reset(
         self,
@@ -407,11 +430,12 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         while attempts_remaining > 0:
             try:
-                return self._generate_condensation(
+                result = self._generate_condensation(
                     forgotten_events=forgotten_events,
                     summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,
                 )
+                return self._fit_summary_to_context(result, view, agent_llm)
             except Exception as e:
                 # If we haven't set a max_event_str_length yet, set it as the largest
                 # event string length.
@@ -557,11 +581,12 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         while attempts_remaining > 0:
             try:
-                return await self._agenerate_condensation(
+                result = await self._agenerate_condensation(
                     forgotten_events=forgotten_events,
                     summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,
                 )
+                return self._fit_summary_to_context(result, view, agent_llm)
             except Exception as e:
                 if max_event_str_length is None:
                     max_event_str_length = max(len(str(e)) for e in forgotten_events)

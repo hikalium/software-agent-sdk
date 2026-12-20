@@ -10,12 +10,29 @@ from openhands.sdk.logger import get_logger
 logger = get_logger(__name__)
 
 
+class ContextUsage(BaseModel):
+    """Usage of the main agent's active context, independent of billed usage."""
+
+    per_turn_token: int = Field(ge=0)
+    context_window: int = Field(ge=0)
+
+
 class ConversationStats(BaseModel):
     """Track per-LLM usage metrics observed during conversations."""
 
     usage_to_metrics: dict[str, Metrics] = Field(
         default_factory=dict,
         description="Active usage metrics tracked by the registry.",
+    )
+    context_usage: ContextUsage | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Context used by the main agent, not by auxiliary LLM calls.",
+    )
+    context_usage_revision: int = Field(
+        default=0,
+        ge=0,
+        description="Revision for ordering context readings across stats snapshots.",
     )
 
     _restored_usage_ids: set[str] = PrivateAttr(default_factory=set)

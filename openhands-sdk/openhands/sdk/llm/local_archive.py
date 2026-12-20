@@ -16,6 +16,7 @@ from openhands.sdk.llm.archive_http import attempt_directory, install_http_archi
 from openhands.sdk.llm.utils.telemetry import _safe_json
 from openhands.sdk.utils.redact import redact_text_secrets
 
+
 ARCHIVE = os.environ.get("OPENHANDS_LLM_ARCHIVE_DIR")
 if ARCHIVE:
     install_http_archive()

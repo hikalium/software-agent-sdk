@@ -36,6 +36,10 @@ from openhands.sdk.agent.utils import (
     parse_tool_call_arguments,
     prepare_llm_messages,
 )
+from openhands.sdk.context.condenser.reporting import (
+    commit_compaction,
+    report_compaction_progress,
+)
 from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
 from openhands.sdk.conversation import (
     CancellationToken,
@@ -954,7 +958,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         # Process condensation event before agent sampels another action
         if isinstance(_messages_or_condensation, Condensation):
-            on_event(_messages_or_condensation)
+            commit_compaction(state, _messages_or_condensation, self.llm, on_event)
             return
 
         _messages = _messages_or_condensation
@@ -1082,15 +1086,17 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             forced_view = state.view.model_copy(
                 update={"unhandled_condensation_request": True}
             )
-            try:
-                result = condenser.condense(forced_view, agent_llm=self.llm)
-            except Exception as exc:
-                raise recovery_error("Automatic compaction failed.") from exc
-            compacted = apply_recovery_compaction(state, result, self.llm, on_event)
+            with report_compaction_progress(on_event):
+                try:
+                    result = condenser.condense(forced_view, agent_llm=self.llm)
+                except Exception as exc:
+                    raise recovery_error("Automatic compaction failed.") from exc
+                compacted = apply_recovery_compaction(state, result, self.llm, on_event)
             self._step(conversation, on_event, stream, retry_view=compacted)
             return
 
         # LLMResponse already contains the converted message and metrics snapshot
+        self._record_context_usage(state, llm_response)
         message: Message = llm_response.message
         response_type = classify_response(message)
 
@@ -1188,7 +1194,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         )
 
         if isinstance(_messages_or_condensation, Condensation):
-            on_event(_messages_or_condensation)
+            commit_compaction(state, _messages_or_condensation, self.llm, on_event)
             return
 
         _messages = _messages_or_condensation
@@ -1324,14 +1330,16 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             forced_view = state.view.model_copy(
                 update={"unhandled_condensation_request": True}
             )
-            try:
-                result = await condenser.acondense(forced_view, agent_llm=self.llm)
-            except Exception as exc:
-                raise recovery_error("Automatic compaction failed.") from exc
-            compacted = apply_recovery_compaction(state, result, self.llm, on_event)
+            with report_compaction_progress(on_event):
+                try:
+                    result = await condenser.acondense(forced_view, agent_llm=self.llm)
+                except Exception as exc:
+                    raise recovery_error("Automatic compaction failed.") from exc
+                compacted = apply_recovery_compaction(state, result, self.llm, on_event)
             await self._astep(conversation, on_event, stream, retry_view=compacted)
             return
 
+        self._record_context_usage(state, llm_response)
         message: Message = llm_response.message
         response_type = classify_response(message)
         if (
@@ -1376,6 +1384,15 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     response_type=response_type,
                     mask_secrets=False,
                 )
+
+    @staticmethod
+    def _record_context_usage(state: ConversationState, response: LLMResponse) -> None:
+        usage = response.metrics.accumulated_token_usage
+        if usage is not None and usage.per_turn_token > 0:
+            state.set_context_usage(
+                usage.per_turn_token,
+                response.context_window or usage.context_window,
+            )
 
     def _context_recovery_condenser(
         self, error: LLMContextWindowExceedError, *, retry_view: View | None

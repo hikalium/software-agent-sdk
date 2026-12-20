@@ -16,6 +16,10 @@ from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAg
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
+from openhands.sdk.context.condenser.reporting import (
+    commit_compaction,
+    report_compaction_progress,
+)
 from openhands.sdk.context.memory import load_memory
 from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.view import View
@@ -60,6 +64,7 @@ from openhands.sdk.event import (
     ObservationEvent,
     PauseEvent,
     ReactionEvent,
+    SystemPromptEvent,
     UserRejectObservation,
 )
 from openhands.sdk.event.ask_user import (
@@ -69,6 +74,7 @@ from openhands.sdk.event.ask_user import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
+from openhands.sdk.event.llm_convertible.message import latest_user_message
 from openhands.sdk.event.message_edit import message_text
 from openhands.sdk.event.reaction import (
     check_reaction_emoji,
@@ -2307,6 +2313,7 @@ class LocalConversation(BaseConversation):
             self.agent = self.agent.model_copy(update=update)
             self._register_agent_llms(self.agent)
             self._state.agent = self.agent
+            self._state.set_context_usage(None)
             self.llm_registry.remove(ASK_AGENT_LLM_USAGE_ID)
 
     def _add_model_router_route_llm(
@@ -4175,33 +4182,48 @@ class LocalConversation(BaseConversation):
                 ")"
             )
 
-        # Call the condenser directly: an agent step would first run any actions
-        # still awaiting confirmation.
+        self._ensure_agent_ready()
+        # A manual request must not run a normal agent turn. Keep the forced
+        # request in memory until it succeeds so a failed attempt cannot leave
+        # a pending request that repeats on the next turn or after a restart.
         with self._state:
-            self._on_event(CondensationRequest())
-            view = self._state.view
-            # Only condense history before the actions awaiting confirmation, cut at
-            # a safe boundary, so their eventual results still follow their calls.
-            pending_ids = {
-                action.id
-                for action in ConversationState.get_unmatched_actions(
-                    self._state.active_branch()
+            with report_compaction_progress(self._on_event):
+                llm = self.agent.llm
+                llm.resolve_runtime_metadata()
+                view = self._state.view.model_copy(
+                    update={"unhandled_condensation_request": True}
                 )
-            }
-            first_pending = next(
-                (i for i, e in enumerate(view.events) if e.id in pending_ids), None
-            )
-            if first_pending is not None:
-                cut = max(i for i in view.manipulation_indices if i <= first_pending)
-                view = View(
-                    events=view.events[:cut], unhandled_condensation_request=True
+                # Only condense history before the actions awaiting confirmation, cut at
+                # a safe boundary, so their eventual results still follow their calls.
+                pending_ids = {
+                    action.id
+                    for action in ConversationState.get_unmatched_actions(
+                        self._state.active_branch()
+                    )
+                }
+                first_pending = next(
+                    (i for i, e in enumerate(view.events) if e.id in pending_ids), None
                 )
-            # Match Agent._step: resolve the routed context window before the
-            # condenser picks a token target.
-            self.agent.llm.resolve_runtime_metadata()
-            condensation = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
-            if isinstance(condensation, Condensation):
-                self._on_event(condensation)
+                if first_pending is not None:
+                    cut = max(
+                        i for i in view.manipulation_indices if i <= first_pending
+                    )
+                    view = View(
+                        events=view.events[:cut], unhandled_condensation_request=True
+                    )
+                    # No older context can be removed before this pending action.
+                    latest_user = latest_user_message(view.events)
+                    if all(
+                        isinstance(event, SystemPromptEvent) or event is latest_user
+                        for event in view.events
+                    ):
+                        commit_compaction(self._state, None, llm, self._on_event)
+                        return
+                result = self.agent.condenser.condense(view, agent_llm=llm)
+                if not isinstance(result, Condensation):
+                    raise ValueError("The condenser did not compact the conversation.")
+                self._on_event(CondensationRequest())
+                commit_compaction(self._state, result, llm, self._on_event)
 
         logger.info("Condensation request processed")
 

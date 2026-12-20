@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from openhands.sdk.context.condenser.utils import get_total_token_count
+from openhands.sdk.context.condenser.reporting import commit_compaction, count_context
 from openhands.sdk.context.view import View
 from openhands.sdk.event import Condensation, CondensationRequest, SystemPromptEvent
 from openhands.sdk.llm import TextContent
@@ -67,8 +67,8 @@ def apply_recovery_compaction(
     result = result.model_copy(update={"forgotten_event_ids": forgotten})
 
     compacted = result.apply(events)
-    old_tokens = get_total_token_count(events, llm)
-    new_tokens = get_total_token_count(compacted, llm)
+    old_tokens = count_context(events, llm)
+    new_tokens = count_context(compacted, llm)
     if old_tokens and new_tokens:
         shrunk = old_tokens - new_tokens >= max(1, min(1024, old_tokens // 20))
     else:
@@ -79,5 +79,5 @@ def apply_recovery_compaction(
         raise recovery_error("Compaction did not free enough context to retry.")
 
     on_event(CondensationRequest())
-    on_event(result)
+    commit_compaction(state, result, llm, on_event, (old_tokens, new_tokens))
     return View(events=compacted)

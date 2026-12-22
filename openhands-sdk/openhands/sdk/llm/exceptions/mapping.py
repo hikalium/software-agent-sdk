@@ -12,6 +12,7 @@ from litellm.exceptions import (
 from .classifier import (
     is_content_policy_violation,
     is_context_window_exceeded,
+    is_unsupported_tokenizer,
     looks_like_auth_error,
     looks_like_malformed_conversation_history_error,
 )
@@ -51,6 +52,12 @@ def map_provider_exception(exception: Exception) -> Exception:
 
     if isinstance(exception, LiteLLMTimeout):
         return LLMTimeoutError(str(exception))
+
+    if is_unsupported_tokenizer(exception):
+        return LLMBadRequestError(
+            "The inference server cannot load this model's tokenizer. "
+            f"Update the inference runtime or select another model. {exception}"
+        )
 
     # Connectivity and service-side availability issues → service unavailable
     if isinstance(

@@ -2,7 +2,8 @@
 
 import asyncio
 import os
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request, status
 from pydantic import BaseModel, Field, SecretStr
@@ -42,6 +43,16 @@ from openhands.sdk.llm.llm_profile_store import (
     LLMProfileStore,
     ProfileLimitExceeded,
     canonical_profile_name,
+)
+from openhands.sdk.llm.model_instructions import (
+    DIRECTORY,
+    LIMIT,
+    InstructionConflict,
+    Instructions,
+    Review,
+    read_instructions,
+    review_edit,
+    save_manual,
 )
 from openhands.sdk.logger import get_logger
 from openhands.sdk.profiles import (
@@ -558,3 +569,72 @@ def activate_profile(
         ),
         llm_applied=llm_applied,
     )
+
+
+class InstructionUpdate(BaseModel, extra="forbid"):
+    target: str
+    revision: str
+    text: str = Field(max_length=LIMIT)
+
+
+class ReviewDecision(BaseModel, extra="forbid"):
+    decision: Literal["approve", "reject"]
+
+
+class ReviewResponse(Review):
+    diff_lines: list[tuple[str, str]]
+
+
+def _require_model_instructions() -> None:
+    if not os.getenv(DIRECTORY):
+        raise NotFound("Model instructions are disabled")
+
+
+def _instruction_model(store: LLMProfileStore, name: str) -> LLM:
+    _require_model_instructions()
+    try:
+        return store.load(name)
+    except FileNotFoundError as exc:
+        raise NotFound("Profile not found") from exc
+
+
+@profiles_router.get("/{name}/instructions")
+def get_model_instructions(
+    name: ProfileName, store: LLMProfileStore = Depends(get_llm_profile_store)
+) -> Instructions:
+    return read_instructions(_instruction_model(store, name))
+
+
+@profiles_router.put("/{name}/instructions")
+def update_model_instructions(
+    name: ProfileName,
+    body: InstructionUpdate,
+    store: LLMProfileStore = Depends(get_llm_profile_store),
+) -> Instructions:
+    try:
+        return save_manual(
+            _instruction_model(store, name), body.target, body.revision, body.text
+        )
+    except InstructionConflict as exc:
+        raise Conflict("Model or instructions changed. Reload before editing.") from exc
+
+
+def _instruction_review(
+    review_id: UUID, decision: Literal["approve", "reject"] | None = None
+) -> ReviewResponse:
+    _require_model_instructions()
+    try:
+        review = review_edit(review_id, decision)
+    except FileNotFoundError as exc:
+        raise NotFound("Proposal not found") from exc
+    return ReviewResponse(**review.model_dump(), diff_lines=review.diff())
+
+
+@profiles_router.get("/instructions/reviews/{review_id}")
+def get_instruction_review(review_id: UUID) -> ReviewResponse:
+    return _instruction_review(review_id)
+
+
+@profiles_router.post("/instructions/reviews/{review_id}")
+def decide_instruction_review(review_id: UUID, body: ReviewDecision) -> ReviewResponse:
+    return _instruction_review(review_id, body.decision)

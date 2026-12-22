@@ -231,3 +231,12 @@ def is_transient_http_error(exception: BaseException) -> bool:
         and "Unable to get json response - " in message
         and "Original Response:" in message
     )
+
+
+def is_unsupported_tokenizer(error: BaseException) -> bool:
+    """llama.cpp returns HTTP 500 for incompatible GGUF tokenizers."""
+    text = str(error).lower()
+    return (
+        "error loading model vocabulary" in text
+        and "unknown pre-tokenizer type" in text
+    )

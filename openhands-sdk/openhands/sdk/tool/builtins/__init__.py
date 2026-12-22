@@ -12,6 +12,9 @@ from openhands.sdk.tool.builtins.classify_and_switch_llm import (
     ClassifyAndSwitchLLMObservation,
     ClassifyAndSwitchLLMTool,
 )
+from openhands.sdk.tool.builtins.edit_model_instructions import (
+    EditModelInstructionsTool,
+)
 from openhands.sdk.tool.builtins.finish import (
     FinishAction,
     FinishExecutor,
@@ -62,6 +65,7 @@ BUILT_IN_TOOL_CLASSES = {
     ThinkTool.__name__: ThinkTool,
     InvokeSkillTool.__name__: InvokeSkillTool,
     SwitchLLMTool.__name__: SwitchLLMTool,
+    EditModelInstructionsTool.__name__: EditModelInstructionsTool,
     VisionInspectTool.__name__: VisionInspectTool,
     ClassifyAndSwitchLLMTool.__name__: ClassifyAndSwitchLLMTool,
 }

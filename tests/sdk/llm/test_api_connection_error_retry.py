@@ -1,12 +1,12 @@
 from unittest.mock import patch
 
 import pytest
-from litellm.exceptions import APIConnectionError
+from litellm.exceptions import APIConnectionError, InternalServerError
 from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse, Usage
 from pydantic import SecretStr
 
 from openhands.sdk.llm import LLM, LLMResponse, Message, TextContent
-from openhands.sdk.llm.exceptions import LLMServiceUnavailableError
+from openhands.sdk.llm.exceptions import LLMBadRequestError, LLMServiceUnavailableError
 
 
 def create_mock_response(content: str = "Test response", response_id: str = "test-id"):
@@ -256,3 +256,17 @@ def test_retry_listener_callback(mock_litellm_completion, default_config):
         assert isinstance(err, APIConnectionError)
         assert attempt >= 1
         assert max_attempts == default_config.num_retries
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_incompatible_tokenizer_does_not_retry(completion, default_config):
+    completion.side_effect = InternalServerError(
+        "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+        "test",
+        "test",
+    )
+    with pytest.raises(LLMBadRequestError, match="Update the inference runtime"):
+        default_config.completion(
+            messages=[Message(role="user", content=[TextContent(text="test")])]
+        )
+    assert completion.call_count == 1

@@ -171,6 +171,7 @@ from openhands.sdk.llm.message import (
     TextContent,
 )
 from openhands.sdk.llm.mixins.non_native_fc import NonNativeToolCallingMixin
+from openhands.sdk.llm.model_instructions import DIRECTORY, with_instructions
 from openhands.sdk.llm.options.chat_options import select_chat_options
 from openhands.sdk.llm.options.responses_options import select_responses_options
 from openhands.sdk.llm.streaming import (
@@ -2031,6 +2032,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         **kwargs,
     ) -> LLMResponse:
         """Generate a response using the configured API mode."""
+        if tools and os.getenv(DIRECTORY):
+            messages = with_instructions(self, messages)
         if self.uses_responses_api():
             return self.responses(
                 messages=messages,
@@ -2067,6 +2070,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         **kwargs,
     ) -> LLMResponse:
         """Async variant of :meth:`generate`."""
+        if tools and os.getenv(DIRECTORY):
+            messages = await asyncio.to_thread(with_instructions, self, messages)
         if self.uses_responses_api():
             return await self.aresponses(
                 messages=messages,

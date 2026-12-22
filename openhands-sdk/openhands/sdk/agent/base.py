@@ -28,6 +28,7 @@ from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.prompts.section import Platform, PromptContext, SecretInfo
 from openhands.sdk.critic.base import CriticBase
 from openhands.sdk.llm import LLM
+from openhands.sdk.llm.model_instructions import DIRECTORY
 from openhands.sdk.llm.utils.model_prompt_spec import get_model_prompt_spec
 from openhands.sdk.llm.utils.openhands_provider import (
     OPENHANDS_SYSTEM_IDENTITY,
@@ -43,7 +44,7 @@ from openhands.sdk.tool import (
     ToolDefinition,
     resolve_tool,
 )
-from openhands.sdk.tool.builtins import InvokeSkillTool
+from openhands.sdk.tool.builtins import EditModelInstructionsTool, InvokeSkillTool
 from openhands.sdk.tool.builtins.vision_inspect import (
     VisionInspectTool,
     has_vision_profile_available,
@@ -614,6 +615,11 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             )
         )
         default_tool_names = list(self.include_default_tools)
+        if (
+            os.getenv(DIRECTORY)
+            and EditModelInstructionsTool.__name__ not in default_tool_names
+        ):
+            default_tool_names.append(EditModelInstructionsTool.__name__)
         if (
             has_invocable_agentskills
             and InvokeSkillTool.__name__ not in default_tool_names

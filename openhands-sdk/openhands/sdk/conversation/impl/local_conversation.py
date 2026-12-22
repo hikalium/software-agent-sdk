@@ -2469,6 +2469,10 @@ class LocalConversation(BaseConversation):
                 )
             )
 
+    def instruction_profile(self, profile_name: str) -> LLM:
+        """Resolve a proposal target without switching or caching credentials."""
+        return self._profile_store.load(profile_name)
+
     def switch_profile(self, profile_name: str) -> None:
         """Switch the agent's LLM to a profile loaded from disk.
 

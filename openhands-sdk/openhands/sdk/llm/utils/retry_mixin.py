@@ -19,6 +19,7 @@ from openhands.sdk.llm.exceptions import LLMNoResponseError
 from openhands.sdk.llm.exceptions.classifier import (
     is_quota_exhaustion_error,
     is_transient_http_error,
+    is_unsupported_tokenizer,
 )
 from openhands.sdk.llm.utils.retry_after import retry_after_seconds
 from openhands.sdk.logger import get_logger
@@ -54,7 +55,9 @@ def transient_error_condition(
     return (
         retry_if_exception_type(exception_types)
         | retry_if_exception(is_transient_http_error)
-    ) & retry_if_exception(lambda e: not is_quota_exhaustion_error(e))
+    ) & retry_if_exception(
+        lambda e: not is_quota_exhaustion_error(e) and not is_unsupported_tokenizer(e)
+    )
 
 
 class _StopBeforeLongWait(stop_base):

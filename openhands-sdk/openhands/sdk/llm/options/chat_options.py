@@ -12,6 +12,7 @@ from openhands.sdk.llm.options.common import (
     apply_extra_headers,
     is_openrouter,
 )
+from openhands.sdk.llm.utils.model_features import model_matches
 
 
 if TYPE_CHECKING:
@@ -103,6 +104,25 @@ def select_chat_options(
         out["prompt_cache_retention"] = llm.prompt_cache_retention
 
     out = apply_extra_body(out, llm)
+    # This GGUF's llama.cpp template can prefill an empty thinking block,
+    # causing a one-token stop on long tool prompts. LiteLLM doesn't map
+    # reasoning_effort to the template switch for OpenAI-compatible routes.
+    if (
+        has_tools
+        and llm.model.startswith("openai/")
+        and model_matches(llm.model, ("huihui-qwen3.8-flash-next-abliterated-gguf",))
+        and llm.reasoning_effort
+        and llm.reasoning_effort != "none"
+        and not supports_reasoning_effort
+    ):
+        body = out.get("extra_body") or {}
+        template = body.get("chat_template_kwargs", {})
+        if isinstance(template, dict) and "enable_thinking" not in template:
+            out["extra_body"] = {
+                **body,
+                "chat_template_kwargs": {**template, "enable_thinking": True},
+            }
+
     context = resolve_llm_call_context(call_context)
     apply_llm_call_context(
         out,

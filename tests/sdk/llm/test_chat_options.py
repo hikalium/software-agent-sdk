@@ -53,6 +53,43 @@ class DummyLLM:
         return self.max_output_tokens
 
 
+HUIHUI_GGUF = "openai/mradermacher/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF:IQ4_XS"
+
+
+def test_huihui_tool_chat_enables_template_thinking_without_mutating_config():
+    body = {"top_k": 20, "chat_template_kwargs": {"preserve_thinking": True}}
+    llm = DummyLLM(model=HUIHUI_GGUF, reasoning_effort="high", litellm_extra_body=body)
+    out = select_chat_options(llm, {}, has_tools=True)
+    assert out["extra_body"] == {
+        "top_k": 20,
+        "chat_template_kwargs": {"preserve_thinking": True, "enable_thinking": True},
+    }
+    assert "enable_thinking" not in body["chat_template_kwargs"]
+    assert "reasoning_effort" not in out
+
+
+@pytest.mark.parametrize(
+    "model,effort,tools",
+    [
+        (HUIHUI_GGUF, "none", True),
+        (HUIHUI_GGUF, None, True),
+        (HUIHUI_GGUF, "high", False),
+        ("openai/another-model", "high", True),
+        (HUIHUI_GGUF.replace("openai/", "litellm_proxy/"), "high", True),
+    ],
+)
+def test_template_thinking_is_scoped(model, effort, tools):
+    llm = DummyLLM(model=model, reasoning_effort=effort)
+    assert "extra_body" not in select_chat_options(llm, {}, has_tools=tools)
+
+
+def test_huihui_tool_chat_respects_explicit_template_setting():
+    llm = DummyLLM(model=HUIHUI_GGUF, reasoning_effort="high")
+    body = {"chat_template_kwargs": {"enable_thinking": False}}
+    out = select_chat_options(llm, {"extra_body": body}, has_tools=True)
+    assert out["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 def test_opus_4_5_uses_reasoning_effort_and_strips_temp_top_p():
     llm = DummyLLM(
         model="claude-opus-4-5-20251101",

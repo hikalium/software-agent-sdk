@@ -14,6 +14,8 @@ import openhands.sdk.security.risk as risk
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.context_recovery import (
     apply_recovery_compaction,
+    check_ollama_headroom,
+    context_model,
     fills_context_window,
     recovery_error,
     truncated_before_output_budget,
@@ -591,6 +593,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             )
     """
 
+    # Re-render the dynamic block after an in-place profile change, including
+    # on reload. The original launch event stays in the immutable history.
+    refresh_profile_context: bool = False
+
     auto_compact_on_context_exhaustion: bool = Field(
         default=True,
         description="Compact conversation history and retry on context exhaustion.",
@@ -791,6 +797,23 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         state.head_is_empty = head_is_empty
         state.rebuild_view()
 
+    def _profile_view(self, state: ConversationState, view: View) -> View:
+        if not self.refresh_profile_context:
+            return view
+        for i, event in enumerate(view.events):
+            if isinstance(event, SystemPromptEvent):
+                dynamic = self.get_dynamic_context(state)
+                events = list(view.events)
+                events[i] = event.model_copy(
+                    update={
+                        "dynamic_context": TextContent(text=dynamic)
+                        if dynamic
+                        else None,
+                    }
+                )
+                return view.model_copy(update={"events": events})
+        return view
+
     def get_dynamic_context(self, state: ConversationState) -> str | None:
         """Get dynamic context for the system prompt, including secrets from state.
 
@@ -946,12 +969,13 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Establish route-aware runtime metadata (cached, no I/O on a hit)
         # before the condenser decides a token threshold, so a routed model's
         # real endpoint limit drives condensation on the first step.
-        self.llm.resolve_runtime_metadata()
+        model = context_model(self.llm)
+        model.resolve_runtime_metadata()
 
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = prepare_llm_messages(
-            state.view if retry_view is None else retry_view,
+            self._profile_view(state, state.view if retry_view is None else retry_view),
             condenser=self.condenser if retry_view is None else None,
             llm=self.llm,
         )
@@ -999,6 +1023,13 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         )
 
         try:
+            if (
+                retry_view is None
+                and self.auto_compact_on_context_exhaustion
+                and self.condenser is not None
+                and self.condenser.handles_condensation_requests()
+            ):
+                check_ollama_headroom(state, model)
             llm_response = self.llm.generate(
                 messages=_messages,
                 tools=list(self.tools_map.values()),
@@ -1008,14 +1039,17 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 on_token=stream.token_callback,
                 call_context=call_context,
             )
-            if self.auto_compact_on_context_exhaustion and (
-                usage := truncated_before_output_budget(llm_response)
+            # A cold model may be absent from /api/ps until the first success.
+            model = context_model(self.llm)
+            usage = truncated_before_output_budget(llm_response)
+            if (
+                not llm_response.context_window
+                and (state.stats.context_usage is None or usage is not None)
+                and is_ollama_runtime_route(model)
             ):
-                limit = llm_response.context_window
-                if limit is None and is_ollama_runtime_route(self.llm):
-                    # A cold model may not have appeared in /api/ps before this call.
-                    self.llm.resolve_runtime_metadata(force=True)
-                    limit = self.llm.effective_max_input_tokens
+                model.resolve_runtime_metadata(force=True)
+            if self.auto_compact_on_context_exhaustion and usage:
+                limit = llm_response.context_window or model.effective_max_input_tokens
                 if fills_context_window(usage, limit):
                     raise recovery_error(
                         "The response was cut off before it could reply."
@@ -1091,7 +1125,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     result = condenser.condense(forced_view, agent_llm=self.llm)
                 except Exception as exc:
                     raise recovery_error("Automatic compaction failed.") from exc
-                compacted = apply_recovery_compaction(state, result, self.llm, on_event)
+                compacted = apply_recovery_compaction(state, result, model, on_event)
             self._step(conversation, on_event, stream, retry_view=compacted)
             return
 
@@ -1183,12 +1217,13 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Establish route-aware runtime metadata (cached, no I/O on a hit)
         # before the condenser decides a token threshold, so a routed model's
         # real endpoint limit drives condensation on the first step.
-        await self.llm.aresolve_runtime_metadata()
+        model = context_model(self.llm)
+        await model.aresolve_runtime_metadata()
 
         # Prepare LLM messages from the cached, incrementally-maintained view.
         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
         _messages_or_condensation = await aprepare_llm_messages(
-            state.view if retry_view is None else retry_view,
+            self._profile_view(state, state.view if retry_view is None else retry_view),
             condenser=self.condenser if retry_view is None else None,
             llm=self.llm,
         )
@@ -1236,6 +1271,13 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         user_message_id = state.last_user_message_id
         try:
+            if (
+                retry_view is None
+                and self.auto_compact_on_context_exhaustion
+                and self.condenser is not None
+                and self.condenser.handles_condensation_requests()
+            ):
+                check_ollama_headroom(state, model)
             # Release the state lock for just the network wait so send_message()
             # and state snapshots aren't blocked for the whole response. No-op
             # unless the run loop holds the lock (e.g. direct astep() in tests).
@@ -1249,13 +1291,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     on_token=stream.token_callback,
                     call_context=call_context,
                 )
-                if self.auto_compact_on_context_exhaustion and (
-                    usage := truncated_before_output_budget(llm_response)
+                # A cold model may be absent from /api/ps until the first success.
+                model = context_model(self.llm)
+                usage = truncated_before_output_budget(llm_response)
+                if (
+                    not llm_response.context_window
+                    and (state.stats.context_usage is None or usage is not None)
+                    and is_ollama_runtime_route(model)
                 ):
-                    limit = llm_response.context_window
-                    if limit is None and is_ollama_runtime_route(self.llm):
-                        await self.llm.aresolve_runtime_metadata(force=True)
-                        limit = self.llm.effective_max_input_tokens
+                    await model.aresolve_runtime_metadata(force=True)
+                if self.auto_compact_on_context_exhaustion and usage:
+                    limit = (
+                        llm_response.context_window or model.effective_max_input_tokens
+                    )
                     if fills_context_window(usage, limit):
                         raise recovery_error(
                             "The response was cut off before it could reply."
@@ -1335,7 +1383,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     result = await condenser.acondense(forced_view, agent_llm=self.llm)
                 except Exception as exc:
                     raise recovery_error("Automatic compaction failed.") from exc
-                compacted = apply_recovery_compaction(state, result, self.llm, on_event)
+                compacted = apply_recovery_compaction(state, result, model, on_event)
             await self._astep(conversation, on_event, stream, retry_view=compacted)
             return
 
@@ -1385,13 +1433,16 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     mask_secrets=False,
                 )
 
-    @staticmethod
-    def _record_context_usage(state: ConversationState, response: LLMResponse) -> None:
+    def _record_context_usage(
+        self, state: ConversationState, response: LLMResponse
+    ) -> None:
         usage = response.metrics.accumulated_token_usage
         if usage is not None and usage.per_turn_token > 0:
             state.set_context_usage(
                 usage.per_turn_token,
-                response.context_window or usage.context_window,
+                response.context_window
+                or context_model(self.llm).effective_max_input_tokens
+                or usage.context_window,
             )
 
     def _context_recovery_condenser(

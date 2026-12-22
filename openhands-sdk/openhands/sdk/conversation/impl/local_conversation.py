@@ -2375,6 +2375,50 @@ class LocalConversation(BaseConversation):
         """Return a RouterLLM-backed conversation to automatic routing."""
         self.update_model_router_selection(ModelRouterSelection(mode="auto"))
 
+    def switch_agent_profile(self, target: AgentBase, previous_suffix: str) -> None:
+        """Apply a compatible native profile without detaching live tools or plugins."""
+        from openhands.sdk.agent.agent import Agent
+        from openhands.sdk.context.agent_context import AgentContext
+
+        with self._state:
+            current = self.agent
+            if not isinstance(current, Agent) or not isinstance(target, Agent):
+                raise ValueError("Only native OpenHands profiles can be switched.")
+            if self._state.execution_status not in {
+                ConversationExecutionStatus.IDLE,
+                ConversationExecutionStatus.PAUSED,
+                ConversationExecutionStatus.FINISHED,
+                ConversationExecutionStatus.ERROR,
+                ConversationExecutionStatus.STUCK,
+            }:
+                raise ValueError(
+                    "Pause the conversation and resolve pending actions first."
+                )
+            context = current.agent_context or AgentContext()
+            suffix = (context.system_message_suffix or "").strip()
+            prefix = previous_suffix.strip()
+            if prefix:
+                if suffix != prefix and not suffix.startswith(prefix + "\n\n"):
+                    raise ValueError("The current profile instructions have changed.")
+                suffix = suffix[len(prefix) :].lstrip()
+            new_prefix = (
+                target.agent_context.system_message_suffix
+                if target.agent_context
+                else None
+            )
+            combined = "\n\n".join(filter(None, [new_prefix, suffix]))
+            self.switch_llm(target.llm)
+            self.agent = self.agent.model_copy(
+                update={
+                    "condenser": target.condenser,
+                    "agent_context": context.model_copy(
+                        update={"system_message_suffix": combined or None}
+                    ),
+                    "refresh_profile_context": True,
+                }
+            )
+            self._state.agent = self.agent
+
     def switch_llm(self, llm: LLM) -> None:
         """Swap the agent's LLM to the given object.
 
@@ -4192,7 +4236,9 @@ class LocalConversation(BaseConversation):
         # a pending request that repeats on the next turn or after a restart.
         with self._state:
             with report_compaction_progress(self._on_event):
-                llm = self.agent.llm
+                from openhands.sdk.agent.context_recovery import context_model
+
+                llm = context_model(self.agent.llm)
                 llm.resolve_runtime_metadata()
                 view = self._state.view.model_copy(
                     update={"unhandled_condensation_request": True}
@@ -4223,7 +4269,7 @@ class LocalConversation(BaseConversation):
                     ):
                         commit_compaction(self._state, None, llm, self._on_event)
                         return
-                result = self.agent.condenser.condense(view, agent_llm=llm)
+                result = self.agent.condenser.condense(view, agent_llm=self.agent.llm)
                 if not isinstance(result, Condensation):
                     raise ValueError("The condenser did not compact the conversation.")
                 self._on_event(CondensationRequest())

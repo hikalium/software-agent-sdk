@@ -9,12 +9,46 @@ from openhands.sdk.context.view import View
 from openhands.sdk.event import Condensation, CondensationRequest, SystemPromptEvent
 from openhands.sdk.llm import TextContent
 from openhands.sdk.llm.exceptions import LLMContextWindowExceedError
+from openhands.sdk.llm.utils.providers.ollama import is_ollama_runtime_route
 
 
 if TYPE_CHECKING:
     from openhands.sdk.conversation import ConversationCallbackType, ConversationState
     from openhands.sdk.event import LLMConvertibleEvent
     from openhands.sdk.llm import LLM, LLMResponse
+
+
+def context_model(llm: LLM) -> LLM:
+    """The router itself has no /api/ps endpoint or allocated context."""
+    from openhands.sdk.llm.router import RouterLLM
+
+    while isinstance(llm, RouterLLM) and llm.active_llm is not None:
+        llm = llm.active_llm
+    return llm
+
+
+def check_ollama_headroom(state: ConversationState, model: LLM) -> None:
+    """Reserve generation space before Ollama truncates a tool call."""
+    usage = state.stats.context_usage
+    if not usage or not is_ollama_runtime_route(model):
+        return
+    limit = model.effective_max_input_tokens
+    if not limit or len(state.view.events) < 6:
+        return
+    # The latest server count includes template and tool definitions. Approximate
+    # only the additional tool results or user messages since that response.
+    used = usage.per_turn_token
+    reserve = min(4096, limit // 8)
+    if used < limit - reserve:
+        tail = []
+        for event in reversed(state.view.events):
+            if event.to_llm_message().role not in ("user", "tool"):
+                break
+            tail.append(event)
+        if tail:
+            used += count_context(tail[::-1], model) or 0
+    if used >= limit - reserve:
+        raise recovery_error("Reserving space for the next tool call.")
 
 
 def truncated_before_output_budget(response: LLMResponse) -> tuple[int, int] | None:

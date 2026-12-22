@@ -110,6 +110,27 @@ class LLMSummarizingCondenser(RollingCondenser):
             self.llm = self.llm.model_copy(update={"stream": False})
         return self
 
+    def _for_summary(self, agent_llm: LLM | None) -> "LLMSummarizingCondenser":
+        # Older persisted conversations serialize a routed condenser as a plain
+        # LLM named "router", without routes. Never send that placeholder to a
+        # provider. Use the agent's selected route, keeping summary accounting.
+        from openhands.sdk.llm.router import RouterLLM
+
+        if (
+            self.llm.model == "router"
+            and not isinstance(self.llm, RouterLLM)
+            and isinstance(agent_llm, RouterLLM)
+        ):
+            selected = agent_llm.active_llm or agent_llm
+            summary = selected.model_copy(
+                update={
+                    "usage_id": self.llm.usage_id,
+                    "stream": selected.requires_streaming,
+                }
+            )
+            return self.model_copy(update={"llm": summary})
+        return self
+
     def handles_condensation_requests(self) -> bool:
         return True
 
@@ -430,7 +451,7 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         while attempts_remaining > 0:
             try:
-                result = self._generate_condensation(
+                result = self._for_summary(agent_llm)._generate_condensation(
                     forgotten_events=forgotten_events,
                     summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,
@@ -488,7 +509,7 @@ class LLMSummarizingCondenser(RollingCondenser):
                 "threshold."
             )
 
-        return self._generate_condensation(
+        return self._for_summary(agent_llm)._generate_condensation(
             forgotten_events=forgotten_events,
             summary_offset=summary_offset,
         )
@@ -561,7 +582,7 @@ class LLMSummarizingCondenser(RollingCondenser):
                 "progress threshold."
             )
 
-        return await self._agenerate_condensation(
+        return await self._for_summary(agent_llm)._agenerate_condensation(
             forgotten_events=forgotten_events,
             summary_offset=summary_offset,
         )
@@ -581,7 +602,7 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         while attempts_remaining > 0:
             try:
-                result = await self._agenerate_condensation(
+                result = await self._for_summary(agent_llm)._agenerate_condensation(
                     forgotten_events=forgotten_events,
                     summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,

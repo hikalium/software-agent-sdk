@@ -696,6 +696,36 @@ async def set_conversation_security_analyzer(
 
 
 @conversation_router.post(
+    "/{conversation_id}/switch_agent_profile",
+    responses=error_responses(
+        {
+            NotFound: "Conversation not found",
+            Conflict: "Conversation is running",
+            Invalid: "Incompatible profile",
+        }
+    ),
+)
+async def switch_conversation_agent_profile(
+    conversation_id: UUID,
+    agent_profile_id: Annotated[UUID, Body(embed=True)],
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> Success:
+    """Change only this conversation's native agent profile between turns."""
+    try:
+        if not await conversation_service.switch_agent_profile(
+            conversation_id, agent_profile_id
+        ):
+            raise NotFound()
+    except ConversationAlreadyRunning as exc:
+        raise Conflict("Pause the conversation before changing agents.") from exc
+    except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as exc:
+        raise launch_error(exc) from exc
+    except ValueError as exc:
+        raise Invalid(str(exc)) from exc
+    return Success()
+
+
+@conversation_router.post(
     "/{conversation_id}/switch_profile",
     responses=error_responses(
         {

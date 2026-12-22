@@ -234,3 +234,75 @@ async def test_model_error_feedback_does_not_replace_latest_user_input(
     assert isinstance(feedback, MessageEvent)
     assert feedback.source == "environment"
     assert feedback.llm_message.role == "user"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_routed_ollama_reserves_tool_space_after_reload(
+    tmp_path, monkeypatch, use_async
+):
+    import asyncio
+
+    from openhands.sdk.llm.router import RandomRouter
+    from openhands.sdk.llm.utils.providers import ollama
+    from openhands.sdk.llm.utils.runtime_metadata import ModelRuntimeMetadata
+
+    calls = []
+    probes = []
+
+    async def running_model(llm):
+        probes.append(llm.model)
+        return ModelRuntimeMetadata(
+            source="ollama_running_model", max_input_tokens=32768, confidence="exact"
+        )
+
+    monkeypatch.setattr(ollama, "aresolve_ollama", running_model)
+
+    def sample(self, messages, **kwargs):
+        calls.append((self.model, self.usage_id, messages))
+        return _response(
+            text="Summary." if self.usage_id == "condenser" else "Done.",
+            finish="stop",
+            prompt=18000,
+        )
+
+    async def async_sample(self, messages, **kwargs):
+        return sample(self, messages, **kwargs)
+
+    monkeypatch.setattr(LLM, "generate", sample)
+    monkeypatch.setattr(LLM, "agenerate", async_sample)
+    model = LLM(model="openai/test:q4", base_url="http://ollama.invalid:11434/v1")
+    router = RandomRouter(
+        model="router", llms_for_routing={"test": model}
+    ).with_manual_route("test")
+    agent = Agent(
+        llm=router,
+        condenser=LLMSummarizingCondenser(
+            llm=router.model_copy(update={"usage_id": "condenser"})
+        ),
+    )
+    restored = Agent.model_validate_json(agent.model_dump_json())
+    convo = Conversation(workspace=str(tmp_path), agent=restored)
+    convo._ensure_agent_ready()
+    for i in range(10):
+        convo._on_event(
+            MessageEvent(
+                source="user" if i % 2 == 0 else "agent",
+                llm_message=Message(
+                    role="user" if i % 2 == 0 else "assistant",
+                    content=[TextContent(text=f"Old exchange {i}. " * 250)],
+                ),
+            )
+        )
+    convo.send_message("Keep this instruction.")
+    convo.state.set_context_usage(32702, 0)
+    if use_async:
+        await convo.arun()
+    else:
+        await asyncio.to_thread(convo.run)
+    assert probes == [model.model]
+    assert [call[0] for call in calls] == [model.model, model.model]
+    assert calls[0][1] == "condenser"
+    assert "Keep this instruction." in str(calls[1][2])
+    assert "Old exchange 3" not in str(calls[1][2])
+    assert sum(isinstance(e, Condensation) for e in convo.state.events) == 1

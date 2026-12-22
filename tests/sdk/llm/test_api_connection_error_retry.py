@@ -270,3 +270,46 @@ def test_incompatible_tokenizer_does_not_retry(completion, default_config):
             messages=[Message(role="user", content=[TextContent(text="test")])]
         )
     assert completion.call_count == 1
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_incomplete_llama_tool_json_retries_with_hint_then_compacts(completion):
+    from openhands.sdk.llm.exceptions import LLMContextWindowExceedError
+
+    error = InternalServerError(
+        'llama-server returned invalid tool call arguments for "terminal": '
+        "unexpected end of JSON input",
+        "openai",
+        "test",
+    )
+    attempts = []
+
+    def fail(**kwargs):
+        attempts.append(list(kwargs["messages"]))
+        raise error
+
+    completion.side_effect = fail
+    llm = LLM(
+        model="openai/test",
+        api_key="test",
+        num_retries=5,
+        retry_min_wait=0,
+        retry_max_wait=0,
+    )
+    messages = [Message(role="user", content=[TextContent(text="Do work.")])]
+    for i in range(2):
+        messages.append(
+            Message(
+                role="tool",
+                name="terminal",
+                tool_call_id=str(i),
+                content=[TextContent(text="done")],
+            )
+        )
+    with pytest.raises(LLMContextWindowExceedError):
+        llm.completion(messages=messages)
+    assert len(attempts) == 2
+    assert attempts[0][-1]["role"] == "tool"
+    assert attempts[1][-1]["role"] == "user"
+    assert "incomplete" in attempts[1][-1]["content"]
+    assert len(messages) == 3

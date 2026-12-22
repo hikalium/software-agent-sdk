@@ -573,3 +573,27 @@ def test_sync_resolution_generation_guards_stale_write(monkeypatch):
     assert newer is not None and newer.max_input_tokens == 2000
     cached = rm.cached_metadata(llm._runtime_metadata, llm._runtime_metadata_fetched_at)
     assert cached is not None and cached.max_input_tokens == 2000
+
+
+@pytest.mark.asyncio
+async def test_cold_ollama_rechecks_after_loading(monkeypatch):
+    llm = LLM(model="openai/qwen:q4", base_url="http://example.invalid:11434/v1")
+    now = rm.time.monotonic()
+    probes = []
+
+    async def probe(model):
+        probes.append(model.model)
+        if len(probes) == 1:
+            return None
+        return ModelRuntimeMetadata(
+            source="ollama_running_model", max_input_tokens=32768, confidence="exact"
+        )
+
+    monkeypatch.setattr(ollama, "aresolve_ollama", probe)
+    monkeypatch.setattr(rm.time, "monotonic", lambda: now)
+    assert await llm.aresolve_runtime_metadata() is None
+    assert await llm.aresolve_runtime_metadata() is None
+    now += 11
+    assert await llm.aresolve_runtime_metadata() is not None
+    assert llm.effective_max_input_tokens == 32768
+    assert len(probes) == 2

@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import threading
+import time
 import warnings
 from collections.abc import (
     AsyncIterable,
@@ -153,6 +154,7 @@ from openhands.sdk.llm.chat_replay import (
     read_details,
 )
 from openhands.sdk.llm.exceptions import (
+    LLMContextWindowExceedError,
     LLMContextWindowTooSmallError,
     LLMNoResponseError,
     is_prompt_cache_too_small,
@@ -277,12 +279,37 @@ LLM_PROFILE_SCHEMA_VERSION: Final[int] = 1
 _T = TypeVar("_T")
 
 
+_INCOMPLETE_TOOL_HINT = (
+    "Your last tool call was incomplete and was not executed. "
+    "Use one short tool call with complete JSON arguments. "
+    "Do not repeat already completed work."
+)
+
+
 @contextmanager
 def _restore_query_on_retry(messages, telemetry_ctx):
     """Some chat templates lose the user turn after long tool output."""
     try:
         yield
     except InternalServerError as error:
+        detail = str(error).lower()
+        if (
+            "llama-server returned invalid tool call arguments" in detail
+            and "unexpected end of json input" in detail
+            and messages
+        ):
+            # Never parse or execute fragments. Give the model one shorter
+            # attempt, then use the agent's bounded context recovery path.
+            if messages[-1]["role"] == "tool":
+                messages.append({"role": "user", "content": _INCOMPLETE_TOOL_HINT})
+                telemetry_ctx["messages"] = messages.copy()
+            elif (
+                messages[-1].get("content") == _INCOMPLETE_TOOL_HINT
+                and sum(m["role"] == "tool" for m in messages) >= 2
+            ):
+                raise LLMContextWindowExceedError(
+                    "Repeatedly truncated tool arguments after tool results."
+                ) from error
         if (
             "no user query found in messages" in str(error).lower()
             and messages
@@ -3504,7 +3531,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     def _store_runtime_metadata(
         self, metadata: ModelRuntimeMetadata | None, generation: int
     ) -> None:
+        from openhands.sdk.llm.utils.providers.ollama import is_ollama_runtime_route
+
         fetched_at, negative_until, resolved = store_result(metadata)
+        # /api/ps lists only loaded models. Recheck soon after a cold start
+        # even if an older conversation already has token counts on disk.
+        if negative_until is not None and is_ollama_runtime_route(self):
+            negative_until = min(negative_until, time.monotonic() + 10)
         # Locked so a concurrent synchronous resolver (its probe runs outside the
         # lock) cannot observe a torn / interleaved cache state. Generation
         # guards against a stale (earlier-started) probe overwriting the result

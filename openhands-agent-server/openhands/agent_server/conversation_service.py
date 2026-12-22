@@ -2065,6 +2065,73 @@ class ConversationService:
                 event_service._active_gateway_runs -= 1
             raise
 
+    async def switch_agent_profile(
+        self, conversation_id: UUID, profile_id: UUID
+    ) -> bool:
+        """Resolve the target through the same stores and runtime as a new launch."""
+        from openhands.sdk.launch import resolve
+        from openhands.sdk.profiles.agent_profile import OpenHandsAgentProfile
+
+        async with self._conversation_lifecycle(conversation_id):
+            service = await self._get_or_load_event_service_locked(conversation_id)
+            if service is None:
+                return False
+            previous = service.stored.launched_agent_profile
+            if previous is None:
+                raise ValueError("This conversation was not launched from a profile.")
+            settings = await self._load_settings()
+            stores = self._launch_stores(settings)
+
+            def load(profile_id: UUID) -> OpenHandsAgentProfile:
+                store = stores.agent_profiles
+                name = store.name_for_id(profile_id) if store else None
+                profile = store.load(name) if store and name else None
+                if (
+                    not isinstance(profile, OpenHandsAgentProfile)
+                    or profile.id != profile_id
+                ):
+                    raise ValueError("Select a stored native OpenHands profile.")
+                return profile
+
+            def prepare() -> tuple[LaunchedAgent, str]:
+                current = load(previous.agent_profile_id)
+                target = load(profile_id)
+                # A live workspace cannot revoke credentials or replace tool executors.
+                mutable = {
+                    "id",
+                    "name",
+                    "revision",
+                    "llm_profile_ref",
+                    "available_llm_profile_refs",
+                    "system_message_suffix",
+                    "condenser",
+                }
+                if (
+                    current.revision != previous.revision
+                    or current.model_dump(exclude=mutable)
+                    != target.model_dump(exclude=mutable)
+                    or target.secret_refs != previous.secret_refs
+                    or target.integration_refs != previous.integration_refs
+                ):
+                    raise ValueError(
+                        "The launch configuration changed. Start a new conversation "
+                        "for different tools, skills or permissions."
+                    )
+                source = resolve(
+                    target, stores, selected_llm_profile_ref=target.llm_profile_ref
+                )
+                launched = finalize(
+                    source,
+                    live_launch_runtime(
+                        self.acp_skill_sourcing, enable_browser=self.enable_browser
+                    ),
+                )
+                return launched, current.system_message_suffix or ""
+
+            launched, suffix = await asyncio.to_thread(prepare)
+            await service.switch_agent_profile(launched, suffix, previous)
+            return True
+
     async def pause_conversation(self, conversation_id: UUID) -> bool:
         event_service = await self._get_or_load_event_service(conversation_id)
         if event_service:

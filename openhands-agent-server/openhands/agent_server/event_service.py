@@ -112,9 +112,11 @@ from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
+from openhands.sdk.launch import LaunchedAgent
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
+from openhands.sdk.profiles.agent_profile import LaunchedAgentProfile
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
@@ -391,7 +393,9 @@ class EventService:
         A new ``stored`` becomes ``self.stored`` only after the write succeeds,
         so a refused write (e.g. lost lease ownership) leaves no visible change.
         """
-        new_stored = self.stored if stored is None else stored
+        self._save_meta_sync(self.stored if stored is None else stored)
+
+    def _save_meta_sync(self, new_stored: StoredConversation) -> None:
         with self._write_guard():
             meta_file = self.conversation_dir / "meta.json"
             atomic_write_text(
@@ -2539,6 +2543,50 @@ class EventService:
         if not self._conversation:
             raise ServiceInactive()
         await self.run_state_op(self._conversation.add_mcp_servers, servers)
+        await self._publish_state_update()
+
+    async def switch_agent_profile(
+        self,
+        launched: LaunchedAgent,
+        previous_suffix: str,
+        previous: LaunchedAgentProfile,
+    ) -> None:
+        async with self._run_lock:
+            if self._closing:
+                raise ServiceInactive()
+            if (self._run_task is not None and not self._run_task.done()) or (
+                self._goal_loop_task is not None and not self._goal_loop_task.done()
+            ):
+                raise ConversationAlreadyRunning()
+            conversation = self.get_conversation()
+
+            def apply() -> None:
+                original = self.stored
+                if original.launched_agent_profile != previous:
+                    raise ValueError(
+                        "The agent profile changed. Refresh the conversation."
+                    )
+                agent = conversation.agent
+                try:
+                    with conversation.state:
+                        conversation.switch_agent_profile(
+                            launched.agent, previous_suffix
+                        )
+                        self._save_meta_sync(
+                            original.model_copy(
+                                update={"launched_agent_profile": launched.profile}
+                            )
+                        )
+                except Exception:
+                    if conversation.agent is not agent:
+                        with conversation.state:
+                            conversation.switch_llm(agent.llm)
+                            conversation.agent = conversation.state.agent = agent
+                    if self.stored is not original:
+                        self._save_meta_sync(original)
+                    raise
+
+            await self.run_state_op(apply)
         await self._publish_state_update()
 
     async def update_secrets(self, secrets: dict[str, SecretValue]):

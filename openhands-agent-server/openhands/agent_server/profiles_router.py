@@ -1,6 +1,7 @@
 """HTTP endpoints for managing named LLM configurations (profiles)."""
 
 import asyncio
+import os
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Request, status
@@ -59,7 +60,8 @@ logger = get_logger(__name__)
 
 profiles_router = APIRouter(prefix="/profiles", tags=["Profiles"])
 
-MAX_PROFILES = 50
+# Both profile creation and agent profile seeding use this server-wide limit.
+MAX_PROFILES = max(1, int(os.environ.get("OH_MAX_LLM_PROFILES", "50")))
 
 ProfileName = Annotated[
     str,

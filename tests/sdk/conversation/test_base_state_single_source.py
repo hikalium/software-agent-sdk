@@ -12,11 +12,15 @@ import json
 import uuid
 
 import pytest
+from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent
+from openhands.sdk.conversation.persistence_const import BASE_STATE
 from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.io import LocalFileStore
+from openhands.sdk.llm import RouterLLM
 from openhands.sdk.mcp.config import MCPServer
+from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 
 
@@ -85,8 +89,6 @@ def test_new_conversation_requires_agent(tmp_path):
 
 def test_resume_drops_stored_mcp_server_without_command_or_url(tmp_path):
     """A state stored while the settings API accepted ``{}`` still resumes."""
-    from openhands.sdk.conversation.persistence_const import BASE_STATE
-
     file_store = LocalFileStore(str(tmp_path))
     workspace = LocalWorkspace(working_dir=str(tmp_path))
     cid = uuid.uuid4()
@@ -110,3 +112,38 @@ def test_resume_drops_stored_mcp_server_without_command_or_url(tmp_path):
         file_store=LocalFileStore(str(tmp_path)),
     )
     assert list(reloaded.agent.mcp_config) == ["good"]
+
+
+def test_resume_decrypts_router_api_keys(tmp_path):
+    workspace = LocalWorkspace(working_dir=str(tmp_path))
+    cipher = Cipher(secret_key="test-conversation-secret")
+    routes = {
+        name: LLM(model="model-a", usage_id=name, api_key=SecretStr(f"test-{name}"))
+        for name in ("primary", "secondary")
+    }
+    router = RouterLLM(llms_for_routing=routes).with_manual_route("secondary")
+    state = ConversationState.create(
+        id=uuid.uuid4(),
+        agent=Agent(llm=router, tools=[]),
+        workspace=workspace,
+        persistence_dir=str(tmp_path),
+        cipher=cipher,
+    )
+    saved = json.loads((tmp_path / BASE_STATE).read_text())["agent"]["llm"]
+    for name, route in routes.items():
+        assert (
+            cipher.decrypt(saved["llms_for_routing"][name]["api_key"]) == route.api_key
+        )
+
+    resumed = ConversationState.create(
+        id=state.id,
+        agent=None,
+        workspace=workspace,
+        persistence_dir=str(tmp_path),
+        cipher=cipher,
+    )
+    restored = resumed.agent.llm
+    assert isinstance(restored, RouterLLM)
+    assert restored.selection.manual_route_name == "secondary"
+    for name, route in routes.items():
+        assert restored.llms_for_routing[name].api_key == route.api_key

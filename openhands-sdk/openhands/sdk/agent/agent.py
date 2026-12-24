@@ -1022,6 +1022,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
+        user_message_id = state.last_user_message_id
         try:
             if (
                 retry_view is None
@@ -1132,6 +1133,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # LLMResponse already contains the converted message and metrics snapshot
         self._record_context_usage(state, llm_response)
         message: Message = llm_response.message
+        # A mid-call user message is already in the event log. Appending this
+        # reply would put its thinking after a prefix the provider never saw.
+        if message.thinking_blocks and user_message_id != state.last_user_message_id:
+            return
         response_type = classify_response(message)
 
         match response_type:
@@ -1405,6 +1410,11 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     )
                 if sources == state.secret_registry.secret_sources:
                     break
+
+        # Secret resolution above can also release the state lock. Check the
+        # prefix under the lock immediately before emitting or executing the reply.
+        if message.thinking_blocks and user_message_id != state.last_user_message_id:
+            return
 
         match response_type:
             case LLMResponseType.TOOL_CALLS:

@@ -17,8 +17,9 @@ from openhands.sdk.agent import ACPAgent, Agent
 from openhands.sdk.agent.acp_agent import _OpenHandsACPBridge
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.turn_pickup import SEND_TIMEOUT_SECONDS, SOCKET_ENV
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import ActionEvent, MessageEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.llm.message import ThinkingBlock
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import (
     Action,
@@ -208,13 +209,19 @@ class InterruptedLLM(TestLLM):
         return super().completion(*args, **kwargs)
 
 
+@pytest.mark.parametrize("signed_thinking", [False, True])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_a_message_sent_during_an_llm_call_is_signalled_at_the_next_step(
-    tmp_path, listener, mode
+    tmp_path, listener, mode, signed_thinking
 ):
-    llm = cast(
-        InterruptedLLM, InterruptedLLM.from_messages([_tool_call(), _reply("done")])
-    )
+    action = _tool_call()
+    if signed_thinking:
+        action = action.model_copy(
+            update={
+                "thinking_blocks": [ThinkingBlock(thinking="plan", signature="sig")]
+            }
+        )
+    llm = cast(InterruptedLLM, InterruptedLLM.from_messages([action, _reply("done")]))
     conversation = LocalConversation(
         agent=Agent(
             llm=llm, tools=[Tool(name=SignalTool.name)], include_default_tools=[]
@@ -234,6 +241,9 @@ def test_a_message_sent_during_an_llm_call_is_signalled_at_the_next_step(
             s["message_ids"] for s in listener.signals if s["op"] == "turn_pickup"
         ]
         assert pickups == [[first], [mid_call]]
+        actions = [e for e in conversation.state.events if isinstance(e, ActionEvent)]
+        assert len(actions) == (0 if signed_thinking else 1)
+        assert llm.call_count == 2
     finally:
         conversation.close()
 

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 
 from pydantic import (
+    BeforeValidator,
     Field,
     SerializeAsAny,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -30,6 +32,12 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _restore_route(value: Any, info: ValidationInfo) -> Any:
+    if isinstance(value, dict) and "llms_for_routing" in value:
+        return RouterLLM.model_validate_router(value, context=info.context)
+    return value
+
+
 class RouterLLM(LLM):
     """
     Base class for multiple LLMs acting as a unified LLM.
@@ -43,7 +51,9 @@ class RouterLLM(LLM):
     _router_types: ClassVar[dict[str, type[RouterLLM]]] = {}
 
     router_name: str = Field(default="base_router", description="Name of the router")
-    llms_for_routing: dict[str, SerializeAsAny[LLM]] = Field(
+    llms_for_routing: dict[
+        str, Annotated[SerializeAsAny[LLM], BeforeValidator(_restore_route)]
+    ] = Field(
         default_factory=dict,
         description="Mapping of route name to LLM instance.",
     )

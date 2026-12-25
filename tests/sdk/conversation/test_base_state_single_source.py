@@ -114,7 +114,8 @@ def test_resume_drops_stored_mcp_server_without_command_or_url(tmp_path):
     assert list(reloaded.agent.mcp_config) == ["good"]
 
 
-def test_resume_decrypts_router_api_keys(tmp_path):
+@pytest.mark.parametrize("nested", [False, True])
+def test_resume_decrypts_router_api_keys(tmp_path, nested):
     workspace = LocalWorkspace(working_dir=str(tmp_path))
     cipher = Cipher(secret_key="test-conversation-secret")
     routes = {
@@ -122,6 +123,10 @@ def test_resume_decrypts_router_api_keys(tmp_path):
         for name in ("primary", "secondary")
     }
     router = RouterLLM(llms_for_routing=routes).with_manual_route("secondary")
+    if nested:
+        router = RouterLLM(
+            llms_for_routing={"default": routes["primary"], "group": router}
+        ).with_manual_route("group")
     state = ConversationState.create(
         id=uuid.uuid4(),
         agent=Agent(llm=router, tools=[]),
@@ -130,6 +135,8 @@ def test_resume_decrypts_router_api_keys(tmp_path):
         cipher=cipher,
     )
     saved = json.loads((tmp_path / BASE_STATE).read_text())["agent"]["llm"]
+    if nested:
+        saved = saved["llms_for_routing"]["group"]
     for name, route in routes.items():
         assert (
             cipher.decrypt(saved["llms_for_routing"][name]["api_key"]) == route.api_key
@@ -144,6 +151,10 @@ def test_resume_decrypts_router_api_keys(tmp_path):
     )
     restored = resumed.agent.llm
     assert isinstance(restored, RouterLLM)
+    if nested:
+        assert restored.selection.manual_route_name == "group"
+        restored = restored.active_llm
+        assert isinstance(restored, RouterLLM)
     assert restored.selection.manual_route_name == "secondary"
     for name, route in routes.items():
         assert restored.llms_for_routing[name].api_key == route.api_key

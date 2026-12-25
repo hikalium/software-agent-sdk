@@ -16,6 +16,7 @@ from openhands.sdk.event import (
     ReactionEvent,
 )
 from openhands.sdk.event.base import Event
+from openhands.sdk.event.condenser import drop_stale_thinking_blocks
 from openhands.sdk.event.llm_convertible.message import latest_user_message
 from openhands.sdk.event.types import EventID
 
@@ -142,11 +143,12 @@ class View(BaseModel):
                 # An old compaction selected this earlier message for removal.
                 # Restoring it is only necessary while it is the current request.
                 if self._retained_legacy_user_id is not None:
-                    self.events = [
+                    retained = [
                         item
                         for item in self.events
                         if item.id != self._retained_legacy_user_id
                     ]
+                    self.events = drop_stale_thinking_blocks(self.events, retained)
                     self._retained_legacy_user_id = None
                 self.events.append(event)
 

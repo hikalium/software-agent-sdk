@@ -1,6 +1,9 @@
 """Tests for View.append_event."""
 
+import pytest
+
 from openhands.sdk.context.view import View
+from openhands.sdk.event import LLMConvertibleEvent, MessageEvent
 from openhands.sdk.event.condenser import (
     Condensation,
     CondensationRequest,
@@ -8,6 +11,7 @@ from openhands.sdk.event.condenser import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
+from openhands.sdk.llm import Message, RedactedThinkingBlock, TextContent, ThinkingBlock
 from tests.sdk.context.view.conftest import (
     create_action_event,
     create_observation_event,
@@ -125,6 +129,80 @@ class TestAppendCondensation:
             latest.id,
         ]
         assert view.events[-1].to_llm_message() == latest.llm_message
+
+    @pytest.mark.parametrize(
+        "forget,insert", [(True, False), (False, True), (True, True)]
+    )
+    def test_compaction_replays_thinking_only_with_its_original_prefix(
+        self, forget: bool, insert: bool
+    ) -> None:
+        prefix = create_action_event("r1", "t1", thinking="before the edit")
+        old = message_event("old task")
+        latest = message_event("current task")
+        blocks = [
+            ThinkingBlock(thinking="plan", signature="original-prefix"),
+            RedactedThinkingBlock(data="opaque"),
+        ]
+        action = create_action_event("r2", "t2", thinking_blocks=blocks)
+        reply = MessageEvent(
+            source="agent",
+            llm_message=Message(
+                role="assistant",
+                content=[TextContent(text="reply")],
+                thinking_blocks=blocks,
+            ),
+        )
+        history = [
+            message_event("start"),
+            prefix,
+            create_observation_event(prefix),
+            old,
+            latest,
+            action,
+            create_observation_event(action),
+            reply,
+        ]
+        compact = Condensation(
+            forgotten_event_ids={old.id} if forget else set(),
+            summary="summary" if insert else None,
+            summary_offset=3 if insert else None,
+            llm_response_id="summary-response",
+        )
+        fresh = create_action_event("r3", "t3", thinking="after the edit")
+        # Exercise the incremental run and a cold resume from the same event log.
+        log = [*history, compact, fresh, create_observation_event(fresh)]
+        live = View()
+        for event in log:
+            live.append_event(event)
+        for view in (live, View.from_events(log)):
+            messages = LLMConvertibleEvent.events_to_messages(view.events)
+            assistants = [m for m in messages if m.role == "assistant"]
+            assert [m.thinking_blocks for m in assistants] == [
+                prefix.thinking_blocks,
+                [],
+                [],
+                fresh.thinking_blocks,
+            ]
+            assert assistants[1].tool_calls == [action.tool_call]
+            assert assistants[2].content == reply.llm_message.content
+            assert any(m.role == "tool" and m.tool_call_id == "t2" for m in messages)
+        assert action.thinking_blocks == reply.thinking_blocks == blocks
+
+    def test_removing_legacy_user_invalidates_later_thinking(self) -> None:
+        old = message_event("original request")
+        compact = Condensation(forgotten_event_ids={old.id}, llm_response_id="summary")
+        action = create_action_event("r1", "t1", thinking="after the original request")
+        view = View.from_events(
+            [old, compact, action, create_observation_event(action)]
+        )
+        assert view.events[1] is action
+
+        view.append_event(message_event("next request"))
+        [tool_use, result, _] = LLMConvertibleEvent.events_to_messages(view.events)
+        assert not tool_use.thinking_blocks
+        assert tool_use.tool_calls == [action.tool_call]
+        assert result.tool_call_id == "t1"
+        assert action.thinking_blocks
 
     def test_condensation_on_empty_view(self) -> None:
         view = View()

@@ -4,9 +4,30 @@ from pydantic import Field
 from rich.text import Text
 
 from openhands.sdk.event.base import Event, LLMConvertibleEvent
-from openhands.sdk.event.llm_convertible.message import latest_user_message
+from openhands.sdk.event.llm_convertible.action import ActionEvent
+from openhands.sdk.event.llm_convertible.message import (
+    MessageEvent,
+    latest_user_message,
+)
 from openhands.sdk.event.types import EventID, SourceType
 from openhands.sdk.llm import Message, TextContent
+
+
+def drop_stale_thinking_blocks(
+    previous: list[LLMConvertibleEvent], edited: list[LLMConvertibleEvent]
+) -> list[LLMConvertibleEvent]:
+    """Drop thinking with a changed prefix from the view only."""
+    prefix_changed = False
+    for i, event in enumerate(edited):
+        if not prefix_changed and i < len(previous) and previous[i] is event:
+            continue
+        prefix_changed = True
+        if isinstance(event, ActionEvent) and event.thinking_blocks:
+            edited[i] = event.model_copy(update={"thinking_blocks": []})
+        elif isinstance(event, MessageEvent) and event.thinking_blocks:
+            message = event.llm_message.model_copy(update={"thinking_blocks": []})
+            edited[i] = event.model_copy(update={"llm_message": message})
+    return edited
 
 
 class Condensation(Event):
@@ -118,7 +139,7 @@ class Condensation(Event):
         if applied.has_summary_metadata:
             assert applied.summary_offset is not None
             output.insert(applied.summary_offset, applied.summary_event)
-        return output
+        return drop_stale_thinking_blocks(events, output)
 
 
 class CondensationRequest(Event):
